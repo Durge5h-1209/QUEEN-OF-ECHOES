@@ -28,4 +28,4 @@ See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and pa
 
 ## Artifacts
 
-- **queen-of-echoes** (`artifacts/queen-of-echoes`, `/`) — "Queen of Echoes" 2D browser action game. Player controls the queen boss; the knight is an adaptive AI bot that learns from the queen's attack habits and grows stronger across 10 levels (HP, damage, shield at L3, bow at L4, double-jump at L6). Single-page React + HTML Canvas, no backend.
+- **queen-of-echoes** (`artifacts/queen-of-echoes`, `/`) — "Queen of Echoes" 2D browser action game. Player controls the queen boss; the knight is an adaptive AI bot that learns from the queen's attack habits and grows stronger across 10 levels (HP, damage, shield at L3, bow at L4, double-jump at L6). Single-page React + HTML Canvas, no backend. Queen rendered from a custom sprite (`src/assets/queen_idle.png`, background-removed) on a dark castle interior backdrop (stone walls, hanging banners, arched moonlit window, columns, flickering torches).

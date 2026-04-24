@@ -25,3 +25,7 @@ pnpm workspace monorepo using TypeScript. Each package manages its own dependenc
 - `pnpm --filter @workspace/api-server run dev` — run API server locally
 
 See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details.
+
+## Artifacts
+
+- **queen-of-echoes** (`artifacts/queen-of-echoes`, `/`) — "Queen of Echoes" 2D browser action game. Player controls the queen boss; the knight is an adaptive AI bot that learns from the queen's attack habits and grows stronger across 10 levels (HP, damage, shield at L3, bow at L4, double-jump at L6). Single-page React + HTML Canvas, no backend.

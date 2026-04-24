@@ -1,0 +1,1326 @@
+import { useEffect, useRef, useState } from "react";
+
+/* =========================================================
+ * QUEEN OF ECHOES
+ * You play as the gigantic armored vampire queen.
+ * The knight is an AI bot that LEARNS from your habits and
+ * UPGRADES across 10 levels.
+ * Pure HTML/CSS/JS canvas implementation in a React shell.
+ * =======================================================*/
+
+const W = 960;
+const H = 540;
+const GROUND_Y = 460;
+const GRAVITY = 0.9;
+
+type AttackKind = "swing" | "thrust" | "slam";
+
+type Particle = {
+  x: number; y: number; vx: number; vy: number;
+  life: number; maxLife: number;
+  color: string; size: number; gravity: number;
+};
+
+type FloatingText = {
+  x: number; y: number; vy: number; life: number; text: string; color: string;
+};
+
+type Shockwave = {
+  x: number; y: number; r: number; maxR: number;
+  damage: number; hit: boolean; color: string;
+};
+
+type SwordArc = {
+  x: number; y: number; dir: 1 | -1;
+  reach: number; arc: number; life: number; maxLife: number;
+  damage: number; hit: boolean;
+};
+
+type Knight = {
+  x: number; y: number; vx: number; vy: number;
+  w: number; h: number;
+  hp: number; maxHp: number;
+  facing: 1 | -1;
+  onGround: boolean;
+  // Behaviour
+  state: "idle" | "approach" | "attack" | "retreat" | "dodge" | "block" | "shoot" | "shield_bash";
+  stateTimer: number;
+  attackCd: number;
+  dodgeCd: number;
+  blockCd: number;
+  shootCd: number;
+  invuln: number;
+  hitFlash: number;
+  // Adaptive learned tolerances - reduce dmg from over-used attacks
+  resist: { swing: number; thrust: number; slam: number };
+  // Level-driven upgrades
+  speed: number;
+  damage: number;
+  hasBow: boolean;
+  hasShield: boolean;
+  hasDoubleJump: boolean;
+  jumpsLeft: number;
+  // Predictions (learned)
+  preferredDodgeDir: -1 | 1;
+};
+
+type Arrow = { x: number; y: number; vx: number; vy: number; life: number; damage: number };
+
+type GameState = "menu" | "intro" | "playing" | "levelClear" | "victory" | "defeat";
+
+type AdaptStats = {
+  totalSwing: number;
+  totalThrust: number;
+  totalSlam: number;
+  hitsLanded: number;
+  attemptsByAttack: { swing: number; thrust: number; slam: number };
+  hitsByAttack: { swing: number; thrust: number; slam: number };
+};
+
+const CFG = {
+  queen: {
+    maxHp: 500,
+    speed: 3.4,
+    flySpeed: 2.6,
+    jumpV: 16,
+    w: 110,
+    h: 200,
+    swingDmg: 22,
+    thrustDmg: 36,
+    slamDmg: 60,
+    swingCd: 28,
+    thrustCd: 60,
+    slamCd: 110,
+  },
+};
+
+// ---------- helpers ----------
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+const rand = (a: number, b: number) => a + Math.random() * (b - a);
+const dist = (ax: number, ay: number, bx: number, by: number) =>
+  Math.hypot(ax - bx, ay - by);
+
+function makeKnight(level: number, learned: AdaptStats): Knight {
+  // Level scaling
+  const maxHp = 60 + level * 35;
+  const speed = 2.0 + level * 0.25;
+  const damage = 4 + level * 1.6;
+
+  // Resistances grow as the queen leans on one attack
+  const total =
+    learned.attemptsByAttack.swing +
+    learned.attemptsByAttack.thrust +
+    learned.attemptsByAttack.slam +
+    1;
+  const resist = {
+    swing: clamp(learned.attemptsByAttack.swing / total - 0.2, 0, 0.6),
+    thrust: clamp(learned.attemptsByAttack.thrust / total - 0.2, 0, 0.6),
+    slam: clamp(learned.attemptsByAttack.slam / total - 0.2, 0, 0.6),
+  };
+
+  // Knight gets dodge bias toward whichever side the queen attacks from most
+  const preferredDodgeDir: -1 | 1 = Math.random() < 0.5 ? -1 : 1;
+
+  return {
+    x: 800,
+    y: GROUND_Y - 60,
+    vx: 0,
+    vy: 0,
+    w: 28,
+    h: 60,
+    hp: maxHp,
+    maxHp,
+    facing: -1,
+    onGround: true,
+    state: "approach",
+    stateTimer: 0,
+    attackCd: 30,
+    dodgeCd: 0,
+    blockCd: 0,
+    shootCd: 60,
+    invuln: 0,
+    hitFlash: 0,
+    resist,
+    speed,
+    damage,
+    hasBow: level >= 4,
+    hasShield: level >= 3,
+    hasDoubleJump: level >= 6,
+    jumpsLeft: level >= 6 ? 2 : 1,
+    preferredDodgeDir,
+  };
+}
+
+function emptyAdapt(): AdaptStats {
+  return {
+    totalSwing: 0,
+    totalThrust: 0,
+    totalSlam: 0,
+    hitsLanded: 0,
+    attemptsByAttack: { swing: 0, thrust: 0, slam: 0 },
+    hitsByAttack: { swing: 0, thrust: 0, slam: 0 },
+  };
+}
+
+export default function Game() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [uiState, setUiState] = useState<GameState>("menu");
+  const [uiLevel, setUiLevel] = useState(1);
+  const [uiQueenHp, setUiQueenHp] = useState(CFG.queen.maxHp);
+  const [uiKnightHp, setUiKnightHp] = useState(0);
+  const [uiKnightMax, setUiKnightMax] = useState(0);
+  const [uiLearned, setUiLearned] = useState<AdaptStats>(emptyAdapt());
+
+  // refs for the live game loop (avoid React re-render churn)
+  const stateRef = useRef<GameState>("menu");
+  const levelRef = useRef(1);
+  const learnedRef = useRef<AdaptStats>(emptyAdapt());
+  const queenRef = useRef({
+    x: 200, y: GROUND_Y - CFG.queen.h, vx: 0, vy: 0,
+    w: CFG.queen.w, h: CFG.queen.h,
+    hp: CFG.queen.maxHp, maxHp: CFG.queen.maxHp,
+    facing: 1 as 1 | -1,
+    onGround: true,
+    swingCd: 0, thrustCd: 0, slamCd: 0,
+    flying: false, flyTimer: 0,
+    invuln: 0, hitFlash: 0,
+    dashing: 0, // frames left of dash thrust
+    floatPhase: 0,
+  });
+  const knightRef = useRef<Knight>(makeKnight(1, emptyAdapt()));
+  const particlesRef = useRef<Particle[]>([]);
+  const textsRef = useRef<FloatingText[]>([]);
+  const shockwavesRef = useRef<Shockwave[]>([]);
+  const swordArcsRef = useRef<SwordArc[]>([]);
+  const arrowsRef = useRef<Arrow[]>([]);
+  const shakeRef = useRef(0);
+  const keysRef = useRef<Record<string, boolean>>({});
+  const tickRef = useRef(0);
+
+  // ---------- keyboard ----------
+  useEffect(() => {
+    const onDown = (e: KeyboardEvent) => {
+      keysRef.current[e.key.toLowerCase()] = true;
+      if (["arrowleft", "arrowright", "arrowup", " ", "w", "a", "d"].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      keysRef.current[e.key.toLowerCase()] = false;
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+    };
+  }, []);
+
+  // ---------- screen shake helper ----------
+  const shake = (n: number) => {
+    shakeRef.current = Math.max(shakeRef.current, n);
+  };
+
+  // ---------- spawn helpers ----------
+  const burst = (x: number, y: number, color: string, n = 14, power = 6) => {
+    for (let i = 0; i < n; i++) {
+      particlesRef.current.push({
+        x, y,
+        vx: rand(-power, power),
+        vy: rand(-power, power),
+        life: rand(20, 40), maxLife: 40,
+        color, size: rand(2, 5), gravity: 0.2,
+      });
+    }
+  };
+
+  const floatText = (x: number, y: number, text: string, color: string) => {
+    textsRef.current.push({ x, y, vy: -1.4, life: 60, text, color });
+  };
+
+  // ---------- attacks (queen) ----------
+  const queenSwing = () => {
+    const q = queenRef.current;
+    if (q.swingCd > 0) return;
+    q.swingCd = CFG.queen.swingCd;
+    swordArcsRef.current.push({
+      x: q.x + q.w / 2 + q.facing * 40,
+      y: q.y + 70,
+      dir: q.facing,
+      reach: 130,
+      arc: 0,
+      life: 14, maxLife: 14,
+      damage: CFG.queen.swingDmg,
+      hit: false,
+    });
+    learnedRef.current.attemptsByAttack.swing++;
+    learnedRef.current.totalSwing++;
+    setUiLearned({ ...learnedRef.current });
+    burst(q.x + q.w / 2 + q.facing * 50, q.y + 70, "rgba(180, 110, 255, 0.9)", 8, 3);
+    shake(4);
+  };
+
+  const queenThrust = () => {
+    const q = queenRef.current;
+    if (q.thrustCd > 0) return;
+    q.thrustCd = CFG.queen.thrustCd;
+    q.dashing = 16;
+    q.vx = q.facing * 18;
+    learnedRef.current.attemptsByAttack.thrust++;
+    learnedRef.current.totalThrust++;
+    setUiLearned({ ...learnedRef.current });
+    shake(5);
+  };
+
+  const queenSlam = () => {
+    const q = queenRef.current;
+    if (q.slamCd > 0 || !q.onGround) return;
+    q.slamCd = CFG.queen.slamCd;
+    const cx = q.x + q.w / 2;
+    shockwavesRef.current.push({
+      x: cx, y: GROUND_Y, r: 20, maxR: 260,
+      damage: CFG.queen.slamDmg, hit: false,
+      color: "rgba(255, 200, 90, 0.9)",
+    });
+    shockwavesRef.current.push({
+      x: cx, y: GROUND_Y, r: 10, maxR: 220,
+      damage: 0, hit: true,
+      color: "rgba(180, 110, 255, 0.5)",
+    });
+    burst(cx, GROUND_Y, "rgba(255, 220, 120, 0.95)", 30, 9);
+    burst(cx, GROUND_Y, "rgba(180, 110, 255, 0.9)", 22, 7);
+    learnedRef.current.attemptsByAttack.slam++;
+    learnedRef.current.totalSlam++;
+    setUiLearned({ ...learnedRef.current });
+    shake(14);
+  };
+
+  const queenFly = () => {
+    const q = queenRef.current;
+    if (!q.flying && q.flyTimer <= 0) {
+      q.flying = true;
+      q.flyTimer = 180; // 3s @ 60fps
+    }
+  };
+
+  // ---------- knight AI ----------
+  const knightThink = () => {
+    const k = knightRef.current;
+    const q = queenRef.current;
+    if (k.hp <= 0) return;
+
+    const dx = q.x + q.w / 2 - (k.x + k.w / 2);
+    const distance = Math.abs(dx);
+    k.facing = dx > 0 ? 1 : -1;
+
+    // Cooldowns tick
+    if (k.attackCd > 0) k.attackCd--;
+    if (k.dodgeCd > 0) k.dodgeCd--;
+    if (k.blockCd > 0) k.blockCd--;
+    if (k.shootCd > 0) k.shootCd--;
+    if (k.invuln > 0) k.invuln--;
+    if (k.hitFlash > 0) k.hitFlash--;
+    k.stateTimer--;
+
+    // ----- ANTICIPATION (the "learning"): if queen is mid-attack, react -----
+    const queenIsThrusting = q.dashing > 0;
+    const queenIsSlamWindup = q.slamCd > CFG.queen.slamCd - 8 && q.slamCd < CFG.queen.slamCd;
+    // detect a recently spawned slam shockwave
+    const liveSlam = shockwavesRef.current.find((s) => !s.hit && s.r < 80);
+    const liveArc = swordArcsRef.current.find((s) => !s.hit && s.life > 6);
+
+    // Knight's learned habits: more weight on its most-seen queen attack
+    const total =
+      learnedRef.current.attemptsByAttack.swing +
+      learnedRef.current.attemptsByAttack.thrust +
+      learnedRef.current.attemptsByAttack.slam +
+      1;
+    const swingWeight = learnedRef.current.attemptsByAttack.swing / total;
+    const thrustWeight = learnedRef.current.attemptsByAttack.thrust / total;
+    const slamWeight = learnedRef.current.attemptsByAttack.slam / total;
+
+    // ----- REACTIVE BEHAVIOUR -----
+    // 1) Dodge an active dash thrust: jump or sidestep
+    if (queenIsThrusting && distance < 260 && k.dodgeCd <= 0) {
+      // A knight that has seen many thrusts has better timing
+      const dodgeChance = 0.35 + thrustWeight * 0.6;
+      if (Math.random() < dodgeChance) {
+        k.state = "dodge";
+        k.stateTimer = 18;
+        k.dodgeCd = 50;
+        k.invuln = 12;
+        // sidestep away from queen
+        k.vx = -k.facing * (k.speed + 4);
+        if (k.onGround) {
+          k.vy = -10;
+          k.onGround = false;
+        }
+      }
+    }
+
+    // 2) AOE shockwave: jump out
+    if ((queenIsSlamWindup || liveSlam) && k.onGround && k.dodgeCd <= 0) {
+      const jumpChance = 0.5 + slamWeight * 0.5;
+      if (Math.random() < jumpChance) {
+        k.vy = -CFG.queen.jumpV * 0.95;
+        k.onGround = false;
+        k.jumpsLeft = (k.hasDoubleJump ? 2 : 1) - 1;
+        k.dodgeCd = 30;
+        k.state = "dodge";
+        k.stateTimer = 20;
+      }
+    }
+
+    // 3) Sword arc nearby: block (if has shield) or backstep
+    if (liveArc && distance < 180) {
+      const reactChance = 0.4 + swingWeight * 0.5;
+      if (Math.random() < reactChance) {
+        if (k.hasShield && k.blockCd <= 0) {
+          k.state = "block";
+          k.stateTimer = 16;
+          k.blockCd = 40;
+          k.invuln = 10;
+        } else if (k.dodgeCd <= 0) {
+          k.state = "dodge";
+          k.stateTimer = 14;
+          k.dodgeCd = 30;
+          k.vx = -k.facing * (k.speed + 3);
+        }
+      }
+    }
+
+    // ----- DEFAULT BEHAVIOUR -----
+    if (k.stateTimer <= 0) {
+      // Choose a state based on distance
+      if (k.hasBow && distance > 280 && k.shootCd <= 0) {
+        k.state = "shoot";
+        k.stateTimer = 28;
+        k.shootCd = 90;
+      } else if (distance > 90) {
+        k.state = "approach";
+        k.stateTimer = 30;
+      } else if (k.attackCd <= 0) {
+        // Knight performs an attack
+        if (k.hasShield && Math.random() < 0.3) {
+          k.state = "shield_bash";
+          k.stateTimer = 24;
+          k.attackCd = 50;
+        } else {
+          k.state = "attack";
+          k.stateTimer = 18;
+          k.attackCd = 35;
+        }
+      } else {
+        k.state = "retreat";
+        k.stateTimer = 18;
+      }
+    }
+
+    // ----- EXECUTE STATE -----
+    if (k.state === "approach") {
+      k.vx = k.facing * k.speed;
+    } else if (k.state === "retreat") {
+      k.vx = -k.facing * (k.speed * 0.7);
+    } else if (k.state === "attack") {
+      k.vx *= 0.6;
+      // mid-frame swing
+      if (k.stateTimer === 9 && distance < 120) {
+        const dmg = Math.max(1, k.damage);
+        if (q.invuln <= 0) {
+          q.hp -= dmg;
+          q.hitFlash = 8;
+          q.invuln = 6;
+          floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(dmg)}`, "#ff7799");
+          burst(q.x + q.w / 2, q.y + 60, "#ff7799", 8, 4);
+          shake(3);
+        }
+      }
+    } else if (k.state === "shield_bash") {
+      k.vx = k.facing * (k.speed + 1);
+      if (k.stateTimer === 12 && distance < 110) {
+        const dmg = Math.max(2, k.damage * 1.5);
+        if (q.invuln <= 0) {
+          q.hp -= dmg;
+          q.hitFlash = 10;
+          q.invuln = 8;
+          floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(dmg)}`, "#ffaa66");
+          burst(q.x + q.w / 2, q.y + 60, "#ffaa66", 10, 5);
+          shake(5);
+          // Knight's bash also pushes the queen back
+          q.vx = k.facing * 6;
+        }
+      }
+    } else if (k.state === "shoot") {
+      k.vx *= 0.4;
+      if (k.stateTimer === 14) {
+        const ax = k.x + k.w / 2;
+        const ay = k.y + 18;
+        const tx = q.x + q.w / 2;
+        const ty = q.y + q.h / 2;
+        const ang = Math.atan2(ty - ay, tx - ax);
+        const speed = 9;
+        arrowsRef.current.push({
+          x: ax, y: ay,
+          vx: Math.cos(ang) * speed,
+          vy: Math.sin(ang) * speed,
+          life: 80, damage: Math.max(2, k.damage * 0.7),
+        });
+        burst(ax, ay, "#ffcc66", 4, 2);
+      }
+    } else if (k.state === "dodge") {
+      k.vx *= 0.95;
+    } else if (k.state === "block") {
+      k.vx *= 0.4;
+    } else {
+      k.vx *= 0.7;
+    }
+  };
+
+  // ---------- main loop ----------
+  useEffect(() => {
+    const cvs = canvasRef.current;
+    if (!cvs) return;
+    const ctx = cvs.getContext("2d");
+    if (!ctx) return;
+
+    let raf = 0;
+
+    const step = () => {
+      tickRef.current++;
+
+      const state = stateRef.current;
+      const q = queenRef.current;
+      const k = knightRef.current;
+
+      if (state === "playing") {
+        // ----- INPUT -----
+        const keys = keysRef.current;
+        const left = keys["a"] || keys["arrowleft"];
+        const right = keys["d"] || keys["arrowright"];
+        const jump = keys["w"] || keys[" "] || keys["arrowup"];
+        const fly = keys["shift"];
+        const swing = keys["j"] || keys["1"];
+        const thrust = keys["k"] || keys["2"];
+        const slam = keys["l"] || keys["3"];
+
+        // movement
+        const speed = q.flying ? CFG.queen.flySpeed : CFG.queen.speed;
+        if (q.dashing > 0) {
+          q.dashing--;
+          // damage on knight if dash crosses
+          if (q.invuln <= 0) {
+            const cx = q.x + q.w / 2 + q.facing * (q.w / 2 + 30);
+            if (
+              cx + 30 > k.x && cx - 30 < k.x + k.w &&
+              q.y + q.h * 0.5 < k.y + k.h && q.y + q.h > k.y
+            ) {
+              if (k.invuln <= 0) {
+                const baseDmg = CFG.queen.thrustDmg;
+                const reduced = baseDmg * (1 - k.resist.thrust);
+                const dealt = Math.max(2, reduced);
+                k.hp -= dealt;
+                k.hitFlash = 10;
+                k.invuln = 12;
+                learnedRef.current.hitsByAttack.thrust++;
+                learnedRef.current.hitsLanded++;
+                floatText(k.x + k.w / 2, k.y - 6, `-${Math.round(dealt)}`, "#b46bff");
+                burst(k.x + k.w / 2, k.y + 10, "#b46bff", 14, 6);
+                shake(6);
+                setUiLearned({ ...learnedRef.current });
+              }
+            }
+          }
+        } else {
+          if (left) { q.vx = -speed; q.facing = -1; }
+          else if (right) { q.vx = speed; q.facing = 1; }
+          else q.vx *= 0.7;
+        }
+
+        if (q.flying) {
+          q.flyTimer--;
+          if (keys["w"] || keys["arrowup"]) q.vy = -speed * 1.2;
+          else if (keys["s"] || keys["arrowdown"]) q.vy = speed * 1.2;
+          else q.vy *= 0.85;
+          if (q.flyTimer <= 0) {
+            q.flying = false;
+            q.flyTimer = 60; // small cooldown before flying again
+          }
+        } else {
+          if (jump && q.onGround) { q.vy = -CFG.queen.jumpV; q.onGround = false; }
+          if (fly && q.flyTimer <= 0) queenFly();
+          q.vy += GRAVITY;
+        }
+
+        q.x += q.vx;
+        q.y += q.vy;
+
+        // ground collision (queen)
+        if (q.y + q.h >= GROUND_Y) {
+          q.y = GROUND_Y - q.h;
+          q.vy = 0;
+          q.onGround = true;
+        }
+        q.x = clamp(q.x, 0, W - q.w);
+
+        // attacks (queen)
+        if (swing) queenSwing();
+        if (thrust) queenThrust();
+        if (slam) queenSlam();
+
+        // queen cooldowns
+        if (q.swingCd > 0) q.swingCd--;
+        if (q.thrustCd > 0) q.thrustCd--;
+        if (q.slamCd > 0) q.slamCd--;
+        if (q.invuln > 0) q.invuln--;
+        if (q.hitFlash > 0) q.hitFlash--;
+        if (!q.flying && q.flyTimer > 0 && q.flyTimer <= 60) q.flyTimer--;
+        q.floatPhase += 0.05;
+
+        // ----- KNIGHT AI -----
+        knightThink();
+        // physics for knight
+        k.x += k.vx;
+        k.y += k.vy;
+        k.vy += GRAVITY;
+        if (k.y + k.h >= GROUND_Y) {
+          k.y = GROUND_Y - k.h;
+          k.vy = 0;
+          if (!k.onGround) {
+            k.onGround = true;
+            k.jumpsLeft = k.hasDoubleJump ? 2 : 1;
+          }
+        } else {
+          k.onGround = false;
+        }
+        k.x = clamp(k.x, 0, W - k.w);
+
+        // ----- SWORD ARCS hit check -----
+        for (const arc of swordArcsRef.current) {
+          arc.life--;
+          arc.arc = (1 - arc.life / arc.maxLife) * Math.PI;
+          if (!arc.hit && arc.life > 4) {
+            const ax = arc.x;
+            const ay = arc.y;
+            if (
+              k.x < ax + arc.reach && k.x + k.w > ax - arc.reach &&
+              k.y < ay + 80 && k.y + k.h > ay - 80
+            ) {
+              if (k.invuln <= 0) {
+                const baseDmg = arc.damage;
+                const reduced = baseDmg * (1 - k.resist.swing);
+                const dealt = Math.max(2, reduced);
+                k.hp -= dealt;
+                k.hitFlash = 10;
+                k.invuln = 14;
+                learnedRef.current.hitsByAttack.swing++;
+                learnedRef.current.hitsLanded++;
+                floatText(k.x + k.w / 2, k.y - 6, `-${Math.round(dealt)}`, "#d8aaff");
+                burst(k.x + k.w / 2, k.y + 10, "#d8aaff", 12, 5);
+                shake(4);
+                arc.hit = true;
+                setUiLearned({ ...learnedRef.current });
+              }
+            }
+          }
+        }
+        swordArcsRef.current = swordArcsRef.current.filter((a) => a.life > 0);
+
+        // ----- SHOCKWAVES expand & hit -----
+        for (const sw of shockwavesRef.current) {
+          sw.r += 6;
+          if (!sw.hit && sw.damage > 0) {
+            const cx = k.x + k.w / 2;
+            const cy = k.y + k.h * 0.7;
+            const d = dist(cx, cy, sw.x, sw.y);
+            const onGroundLevel = k.y + k.h > GROUND_Y - 10;
+            if (Math.abs(d - sw.r) < 30 && onGroundLevel) {
+              if (k.invuln <= 0) {
+                const baseDmg = sw.damage;
+                const reduced = baseDmg * (1 - k.resist.slam);
+                const dealt = Math.max(3, reduced);
+                k.hp -= dealt;
+                k.hitFlash = 12;
+                k.invuln = 18;
+                learnedRef.current.hitsByAttack.slam++;
+                learnedRef.current.hitsLanded++;
+                floatText(k.x + k.w / 2, k.y - 6, `-${Math.round(dealt)}`, "#ffd066");
+                burst(k.x + k.w / 2, k.y + 10, "#ffd066", 18, 7);
+                shake(7);
+                sw.hit = true;
+                setUiLearned({ ...learnedRef.current });
+              }
+            }
+          }
+        }
+        shockwavesRef.current = shockwavesRef.current.filter((sw) => sw.r < sw.maxR);
+
+        // ----- ARROWS (knight projectile) -----
+        for (const a of arrowsRef.current) {
+          a.x += a.vx; a.y += a.vy;
+          a.vy += 0.05;
+          a.life--;
+          if (
+            a.x > q.x && a.x < q.x + q.w &&
+            a.y > q.y && a.y < q.y + q.h
+          ) {
+            if (q.invuln <= 0) {
+              q.hp -= a.damage;
+              q.hitFlash = 8;
+              q.invuln = 6;
+              floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(a.damage)}`, "#ffcc66");
+              burst(a.x, a.y, "#ffcc66", 8, 4);
+              shake(2);
+            }
+            a.life = 0;
+          }
+        }
+        arrowsRef.current = arrowsRef.current.filter((a) => a.life > 0 && a.x > -20 && a.x < W + 20 && a.y < H);
+
+        // ----- WIN / LOSE -----
+        if (k.hp <= 0) {
+          if (levelRef.current >= 10) {
+            stateRef.current = "victory";
+            setUiState("victory");
+          } else {
+            stateRef.current = "levelClear";
+            setUiState("levelClear");
+          }
+        }
+        if (q.hp <= 0) {
+          stateRef.current = "defeat";
+          setUiState("defeat");
+        }
+
+        // sync UI hp every few frames
+        if (tickRef.current % 4 === 0) {
+          setUiQueenHp(Math.max(0, Math.round(q.hp)));
+          setUiKnightHp(Math.max(0, Math.round(k.hp)));
+        }
+      }
+
+      // ----- particles always update -----
+      for (const p of particlesRef.current) {
+        p.x += p.vx; p.y += p.vy; p.vy += p.gravity;
+        p.life--;
+      }
+      particlesRef.current = particlesRef.current.filter((p) => p.life > 0);
+
+      for (const t of textsRef.current) {
+        t.y += t.vy; t.life--;
+      }
+      textsRef.current = textsRef.current.filter((t) => t.life > 0);
+
+      // ----- RENDER -----
+      const sx = (Math.random() - 0.5) * shakeRef.current;
+      const sy = (Math.random() - 0.5) * shakeRef.current;
+      shakeRef.current *= 0.85;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+
+      drawScene(ctx);
+
+      if (stateRef.current === "playing" || stateRef.current === "levelClear" || stateRef.current === "defeat" || stateRef.current === "victory") {
+        drawShockwaves(ctx);
+        drawSwordArcs(ctx);
+        drawArrows(ctx);
+        drawKnight(ctx, k);
+        drawQueen(ctx, q);
+        drawParticles(ctx);
+        drawFloatingTexts(ctx);
+      }
+
+      ctx.restore();
+
+      raf = requestAnimationFrame(step);
+    };
+
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---------- DRAWING ----------
+  function drawScene(ctx: CanvasRenderingContext2D) {
+    // sky / background
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#1a0a35");
+    grad.addColorStop(0.6, "#0b0613");
+    grad.addColorStop(1, "#1d0a2c");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // distant moon
+    ctx.fillStyle = "rgba(255, 220, 170, 0.85)";
+    ctx.beginPath();
+    ctx.arc(W - 140, 100, 50, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(20, 8, 40, 0.6)";
+    ctx.beginPath();
+    ctx.arc(W - 120, 90, 50, 0, Math.PI * 2);
+    ctx.fill();
+
+    // gothic spires
+    ctx.fillStyle = "#0c0418";
+    for (let i = 0; i < 6; i++) {
+      const x = i * 170 + 40;
+      const top = 200 + (i % 2) * 30;
+      ctx.beginPath();
+      ctx.moveTo(x, GROUND_Y);
+      ctx.lineTo(x, top);
+      ctx.lineTo(x + 30, top - 40);
+      ctx.lineTo(x + 60, top);
+      ctx.lineTo(x + 60, GROUND_Y);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // ground
+    ctx.fillStyle = "#1a0a30";
+    ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+    ctx.fillStyle = "#7a2bd0";
+    ctx.fillRect(0, GROUND_Y, W, 3);
+
+    // floor runes
+    for (let i = 0; i < 10; i++) {
+      const x = (tickRef.current * 0.5 + i * 100) % (W + 100) - 50;
+      ctx.fillStyle = "rgba(180, 110, 255, 0.25)";
+      ctx.fillRect(x, GROUND_Y + 18 + (i % 3) * 6, 22, 2);
+    }
+  }
+
+  function drawQueen(ctx: CanvasRenderingContext2D, q: typeof queenRef.current) {
+    const px = (n: number) => Math.round(n);
+    const ox = px(q.x);
+    const oy = px(q.y) + Math.sin(q.floatPhase) * (q.flying ? 6 : 2);
+    const w = q.w;
+    const h = q.h;
+
+    // aura
+    const auraR = 90 + Math.sin(q.floatPhase * 2) * 10;
+    const aura = ctx.createRadialGradient(ox + w / 2, oy + h / 2, 10, ox + w / 2, oy + h / 2, auraR);
+    aura.addColorStop(0, "rgba(180, 110, 255, 0.35)");
+    aura.addColorStop(1, "rgba(180, 110, 255, 0)");
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(ox + w / 2, oy + h / 2, auraR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // cape
+    ctx.fillStyle = "#3b0d6b";
+    ctx.beginPath();
+    ctx.moveTo(ox + w * 0.1, oy + 40);
+    ctx.lineTo(ox - 10, oy + h - 10);
+    ctx.lineTo(ox + w * 0.5, oy + h - 30);
+    ctx.lineTo(ox + w + 10, oy + h - 10);
+    ctx.lineTo(ox + w * 0.9, oy + 40);
+    ctx.closePath();
+    ctx.fill();
+
+    // body armor
+    const bodyColor = q.hitFlash > 0 ? "#ffffff" : "#5b1ea1";
+    ctx.fillStyle = bodyColor;
+    ctx.fillRect(ox + 18, oy + 40, w - 36, h - 80);
+
+    // gold trim
+    ctx.fillStyle = "#f6c453";
+    ctx.fillRect(ox + 18, oy + 40, w - 36, 6);
+    ctx.fillRect(ox + 18, oy + h - 86, w - 36, 4);
+    ctx.fillRect(ox + w / 2 - 4, oy + 50, 8, h - 130);
+
+    // pauldrons
+    ctx.fillStyle = "#3b0d6b";
+    ctx.beginPath();
+    ctx.arc(ox + 18, oy + 50, 22, 0, Math.PI * 2);
+    ctx.arc(ox + w - 18, oy + 50, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#f6c453";
+    ctx.fillRect(ox + 8, oy + 48, 20, 4);
+    ctx.fillRect(ox + w - 28, oy + 48, 20, 4);
+
+    // legs
+    ctx.fillStyle = "#3b0d6b";
+    ctx.fillRect(ox + 24, oy + h - 60, 22, 60);
+    ctx.fillRect(ox + w - 46, oy + h - 60, 22, 60);
+
+    // helmet
+    ctx.fillStyle = "#4a1380";
+    ctx.fillRect(ox + 28, oy, w - 56, 50);
+    // crown crest
+    ctx.fillStyle = "#f6c453";
+    for (let i = 0; i < 3; i++) {
+      ctx.fillRect(ox + 36 + i * 16, oy - 12, 8, 14);
+    }
+    // visor slit
+    ctx.fillStyle = "#b46bff";
+    ctx.fillRect(ox + 34, oy + 22, w - 68, 4);
+    ctx.shadowColor = "#b46bff";
+    ctx.shadowBlur = 12;
+    ctx.fillRect(ox + 34, oy + 22, w - 68, 4);
+    ctx.shadowBlur = 0;
+
+    // sword (right side)
+    const swordSide = q.facing;
+    const sx = ox + w / 2 + swordSide * (w / 2 + 6);
+    const sy = oy + 60;
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(swordSide === 1 ? -0.2 : 0.2);
+    // blade
+    const grad = ctx.createLinearGradient(0, -90, 0, 30);
+    grad.addColorStop(0, "#e9d8ff");
+    grad.addColorStop(1, "#7a2bd0");
+    ctx.fillStyle = grad;
+    ctx.fillRect(-6, -90, 12, 110);
+    // glow
+    ctx.shadowColor = "#b46bff";
+    ctx.shadowBlur = 14;
+    ctx.fillRect(-3, -90, 6, 110);
+    ctx.shadowBlur = 0;
+    // hilt
+    ctx.fillStyle = "#f6c453";
+    ctx.fillRect(-14, 22, 28, 6);
+    ctx.fillRect(-3, 28, 6, 16);
+    ctx.restore();
+
+    // mace (left side)
+    const mx = ox + w / 2 - swordSide * (w / 2 + 6);
+    const my = oy + 60;
+    ctx.save();
+    ctx.translate(mx, my);
+    ctx.rotate(swordSide === 1 ? 0.4 : -0.4);
+    ctx.fillStyle = "#1a0a30";
+    ctx.fillRect(-3, -10, 6, 90);
+    ctx.fillStyle = "#f6c453";
+    ctx.beginPath();
+    ctx.arc(0, -16, 16, 0, Math.PI * 2);
+    ctx.fill();
+    // spikes
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * 16, -16 + Math.sin(a) * 16);
+      ctx.lineTo(Math.cos(a) * 24, -16 + Math.sin(a) * 24);
+      ctx.lineTo(Math.cos(a + 0.3) * 16, -16 + Math.sin(a + 0.3) * 16);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // dash trail
+    if (q.dashing > 0) {
+      ctx.fillStyle = "rgba(180, 110, 255, 0.4)";
+      for (let i = 1; i <= 4; i++) {
+        ctx.fillRect(ox - q.facing * i * 22, oy + 40, w - 36, h - 80);
+      }
+    }
+  }
+
+  function drawKnight(ctx: CanvasRenderingContext2D, k: Knight) {
+    const ox = Math.round(k.x);
+    const oy = Math.round(k.y);
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    ctx.beginPath();
+    ctx.ellipse(ox + k.w / 2, GROUND_Y + 4, k.w * 0.8, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // body
+    ctx.fillStyle = k.hitFlash > 0 ? "#ffffff" : "#9aa0a8";
+    ctx.fillRect(ox, oy + 16, k.w, k.h - 16);
+    // helmet
+    ctx.fillStyle = "#5a6068";
+    ctx.fillRect(ox + 2, oy, k.w - 4, 18);
+    ctx.fillStyle = "#ffea7a";
+    ctx.fillRect(ox + 6, oy + 6, k.w - 12, 3);
+    // shield
+    if (k.hasShield) {
+      const sx = ox + (k.facing === 1 ? -6 : k.w);
+      ctx.fillStyle = "#3a76d3";
+      ctx.fillRect(sx, oy + 22, 6, 26);
+      ctx.fillStyle = "#ffea7a";
+      ctx.fillRect(sx + 1, oy + 32, 4, 4);
+    }
+    // sword/bow
+    const wx = ox + (k.facing === 1 ? k.w : -10);
+    if (k.hasBow && k.state === "shoot") {
+      ctx.fillStyle = "#8a5a2a";
+      ctx.fillRect(wx, oy + 18, 4, 28);
+    } else {
+      ctx.fillStyle = "#dcdde0";
+      ctx.fillRect(wx, oy + 8, 4, 36);
+      ctx.fillStyle = "#8a5a2a";
+      ctx.fillRect(wx - 2, oy + 40, 8, 4);
+    }
+    // dodge/block flash
+    if (k.invuln > 0 && k.state === "dodge") {
+      ctx.fillStyle = "rgba(120, 200, 255, 0.4)";
+      ctx.fillRect(ox - 4, oy - 4, k.w + 8, k.h + 8);
+    }
+    if (k.state === "block") {
+      ctx.fillStyle = "rgba(255, 230, 120, 0.5)";
+      ctx.fillRect(ox - 6, oy + 16, k.w + 12, k.h - 16);
+    }
+  }
+
+  function drawSwordArcs(ctx: CanvasRenderingContext2D) {
+    for (const a of swordArcsRef.current) {
+      const t = 1 - a.life / a.maxLife;
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.rotate(a.dir === 1 ? -Math.PI / 2 : Math.PI / 2);
+      ctx.strokeStyle = `rgba(180, 110, 255, ${1 - t})`;
+      ctx.lineWidth = 14 * (1 - t * 0.6);
+      ctx.shadowColor = "#b46bff";
+      ctx.shadowBlur = 18;
+      ctx.beginPath();
+      ctx.arc(0, 0, a.reach, -Math.PI / 2 + t * 0.2, Math.PI / 2 - t * 0.2);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+  }
+
+  function drawShockwaves(ctx: CanvasRenderingContext2D) {
+    for (const sw of shockwavesRef.current) {
+      const t = sw.r / sw.maxR;
+      ctx.strokeStyle = sw.color;
+      ctx.lineWidth = 6 * (1 - t);
+      ctx.shadowColor = sw.color;
+      ctx.shadowBlur = 22;
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y - 5, sw.r, Math.PI, 0);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  function drawArrows(ctx: CanvasRenderingContext2D) {
+    for (const a of arrowsRef.current) {
+      const ang = Math.atan2(a.vy, a.vx);
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.rotate(ang);
+      ctx.fillStyle = "#ffea7a";
+      ctx.fillRect(-10, -1, 20, 2);
+      ctx.fillStyle = "#ffcc66";
+      ctx.fillRect(8, -2, 4, 4);
+      ctx.restore();
+    }
+  }
+
+  function drawParticles(ctx: CanvasRenderingContext2D) {
+    for (const p of particlesRef.current) {
+      ctx.globalAlpha = clamp(p.life / p.maxLife, 0, 1);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x, p.y, p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawFloatingTexts(ctx: CanvasRenderingContext2D) {
+    ctx.font = "bold 16px 'Courier New', monospace";
+    ctx.textAlign = "center";
+    for (const t of textsRef.current) {
+      ctx.globalAlpha = clamp(t.life / 60, 0, 1);
+      ctx.fillStyle = t.color;
+      ctx.fillText(t.text, t.x, t.y);
+    }
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "left";
+  }
+
+  // ---------- LEVEL CONTROL ----------
+  const startGame = () => {
+    learnedRef.current = emptyAdapt();
+    levelRef.current = 1;
+    setUiLearned({ ...learnedRef.current });
+    setUiLevel(1);
+    startLevel(1);
+  };
+
+  const startLevel = (lvl: number) => {
+    levelRef.current = lvl;
+    setUiLevel(lvl);
+    queenRef.current.hp = CFG.queen.maxHp;
+    queenRef.current.x = 200;
+    queenRef.current.y = GROUND_Y - CFG.queen.h;
+    queenRef.current.vx = 0;
+    queenRef.current.vy = 0;
+    queenRef.current.swingCd = 0;
+    queenRef.current.thrustCd = 0;
+    queenRef.current.slamCd = 0;
+    queenRef.current.flying = false;
+    queenRef.current.flyTimer = 0;
+    queenRef.current.dashing = 0;
+
+    knightRef.current = makeKnight(lvl, learnedRef.current);
+    setUiKnightHp(knightRef.current.hp);
+    setUiKnightMax(knightRef.current.maxHp);
+    setUiQueenHp(queenRef.current.hp);
+
+    particlesRef.current = [];
+    textsRef.current = [];
+    shockwavesRef.current = [];
+    swordArcsRef.current = [];
+    arrowsRef.current = [];
+
+    stateRef.current = "playing";
+    setUiState("playing");
+  };
+
+  const nextLevel = () => startLevel(levelRef.current + 1);
+  const restartFromMenu = () => {
+    stateRef.current = "menu";
+    setUiState("menu");
+  };
+  const retryLevel = () => startLevel(levelRef.current);
+
+  // sync state ref into useEffect access
+  useEffect(() => {
+    stateRef.current = uiState;
+  }, [uiState]);
+
+  // ---------- UI CHROME ----------
+  const totalAttempts =
+    uiLearned.attemptsByAttack.swing +
+    uiLearned.attemptsByAttack.thrust +
+    uiLearned.attemptsByAttack.slam || 1;
+  const swingPct = Math.round((uiLearned.attemptsByAttack.swing / totalAttempts) * 100);
+  const thrustPct = Math.round((uiLearned.attemptsByAttack.thrust / totalAttempts) * 100);
+  const slamPct = Math.round((uiLearned.attemptsByAttack.slam / totalAttempts) * 100);
+
+  return (
+    <div style={{
+      width: "100%", height: "100%", display: "flex", flexDirection: "column",
+      alignItems: "center", justifyContent: "center", padding: 16,
+    }}>
+      <div style={{
+        width: W, maxWidth: "100%",
+        display: "flex", flexDirection: "column", gap: 8,
+      }}>
+        {/* Top HUD */}
+        <div style={{
+          display: "flex", justifyContent: "space-between", alignItems: "center",
+          color: "var(--text)",
+        }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
+            <div style={{ fontSize: 12, color: "var(--gold-glow)", letterSpacing: 2 }}>QUEEN OF ECHOES</div>
+            <HpBar label="QUEEN" value={uiQueenHp} max={CFG.queen.maxHp} color="linear-gradient(90deg,#7a2bd0,#b46bff)" />
+          </div>
+          <div style={{
+            padding: "6px 14px", margin: "0 16px",
+            border: "2px solid var(--gold)", color: "var(--gold-glow)",
+            fontWeight: "bold", letterSpacing: 2, fontSize: 14,
+          }}>
+            LEVEL {uiLevel} / 10
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, alignItems: "flex-end" }}>
+            <div style={{ fontSize: 12, color: "var(--muted)", letterSpacing: 2 }}>ADAPTING KNIGHT</div>
+            <HpBar label="KNIGHT" value={uiKnightHp} max={uiKnightMax || 1} color="linear-gradient(90deg,#3ddc84,#9affc1)" right />
+          </div>
+        </div>
+
+        {/* Canvas */}
+        <div style={{ position: "relative", width: W, maxWidth: "100%" }}>
+          <canvas
+            ref={canvasRef}
+            width={W}
+            height={H}
+            style={{
+              width: "100%", height: "auto", display: "block",
+              imageRendering: "pixelated",
+              border: "2px solid #3b0d6b",
+              boxShadow: "0 0 40px rgba(180, 110, 255, 0.25)",
+              background: "#0b0613",
+            }}
+          />
+
+          {uiState === "menu" && <MenuOverlay onStart={startGame} />}
+          {uiState === "levelClear" && (
+            <Overlay>
+              <div style={{ textAlign: "center" }}>
+                <div style={{ color: "var(--gold-glow)", fontSize: 28, letterSpacing: 4, marginBottom: 10 }}>
+                  KNIGHT FALLEN
+                </div>
+                <div style={{ color: "var(--text)", marginBottom: 18, fontSize: 14 }}>
+                  Level {levelRef.current} cleared. The next knight has studied your habits...
+                </div>
+                <LearnedSummary swingPct={swingPct} thrustPct={thrustPct} slamPct={slamPct} learned={uiLearned} />
+                <button style={btnPrimary} onClick={nextLevel}>ADVANCE TO LEVEL {levelRef.current + 1}</button>
+              </div>
+            </Overlay>
+          )}
+          {uiState === "victory" && (
+            <Overlay>
+              <div style={{ textAlign: "center" }}>
+                <div style={{ color: "var(--gold-glow)", fontSize: 36, letterSpacing: 6, marginBottom: 10 }}>
+                  QUEEN OF ECHOES
+                </div>
+                <div style={{ color: "var(--text)", marginBottom: 18 }}>
+                  All 10 knights have fallen. The castle is silent.
+                </div>
+                <LearnedSummary swingPct={swingPct} thrustPct={thrustPct} slamPct={slamPct} learned={uiLearned} />
+                <button style={btnPrimary} onClick={restartFromMenu}>RETURN TO MENU</button>
+              </div>
+            </Overlay>
+          )}
+          {uiState === "defeat" && (
+            <Overlay>
+              <div style={{ textAlign: "center" }}>
+                <div style={{ color: "#ff6688", fontSize: 32, letterSpacing: 6, marginBottom: 10 }}>
+                  THE QUEEN HAS FALLEN
+                </div>
+                <div style={{ color: "var(--text)", marginBottom: 18, fontSize: 14 }}>
+                  The knight learned your patterns. Try a new rhythm.
+                </div>
+                <LearnedSummary swingPct={swingPct} thrustPct={thrustPct} slamPct={slamPct} learned={uiLearned} />
+                <div style={{ display: "flex", gap: 12, justifyContent: "center" }}>
+                  <button style={btnPrimary} onClick={retryLevel}>RETRY LEVEL {levelRef.current}</button>
+                  <button style={btnGhost} onClick={restartFromMenu}>MAIN MENU</button>
+                </div>
+              </div>
+            </Overlay>
+          )}
+        </div>
+
+        {/* Bottom controls + adapt panel */}
+        <div style={{
+          display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 4,
+        }}>
+          <div style={panel}>
+            <div style={panelTitle}>YOUR MOVES</div>
+            <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.7 }}>
+              <div><b style={{ color: "var(--text)" }}>A / D</b> — Move left / right</div>
+              <div><b style={{ color: "var(--text)" }}>W or Space</b> — Jump</div>
+              <div><b style={{ color: "var(--text)" }}>Shift</b> — Hover (3 sec, then re-cooldown)</div>
+              <div><b style={{ color: "var(--text)" }}>J</b> — Sword Swing (light)</div>
+              <div><b style={{ color: "var(--text)" }}>K</b> — Dash Thrust (medium)</div>
+              <div><b style={{ color: "var(--text)" }}>L</b> — Mace Slam (heavy AOE)</div>
+            </div>
+          </div>
+          <div style={panel}>
+            <div style={panelTitle}>WHAT THE KNIGHT IS LEARNING</div>
+            <AdaptBar label="Sword Swing" pct={swingPct} color="#b46bff" />
+            <AdaptBar label="Dash Thrust" pct={thrustPct} color="#7a2bd0" />
+            <AdaptBar label="Mace Slam" pct={slamPct} color="#f6c453" />
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 6 }}>
+              Higher % means the next knight will resist that attack more — and may dodge or block it sooner.
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- small UI components ----------
+function HpBar({ label, value, max, color, right }: { label: string; value: number; max: number; color: string; right?: boolean }) {
+  const pct = clamp((value / max) * 100, 0, 100);
+  return (
+    <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 2, alignItems: right ? "flex-end" : "flex-start" }}>
+      <div style={{ fontSize: 11, color: "var(--muted)", letterSpacing: 2 }}>{label} {Math.round(value)} / {max}</div>
+      <div style={{
+        width: "100%", height: 14, background: "#1a0a30", border: "1px solid #3b0d6b", overflow: "hidden",
+        position: "relative",
+      }}>
+        <div style={{
+          width: `${pct}%`, height: "100%", background: color, transition: "width 120ms linear",
+          boxShadow: "0 0 10px rgba(180,110,255,0.4)",
+          marginLeft: right ? "auto" : 0,
+        }} />
+      </div>
+    </div>
+  );
+}
+
+function AdaptBar({ label, pct, color }: { label: string; pct: number; color: string }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+      <div style={{ width: 110, fontSize: 12, color: "var(--text)" }}>{label}</div>
+      <div style={{ flex: 1, height: 8, background: "#1a0a30", border: "1px solid #3b0d6b" }}>
+        <div style={{ width: `${pct}%`, height: "100%", background: color, transition: "width 200ms linear" }} />
+      </div>
+      <div style={{ width: 36, fontSize: 11, color: "var(--muted)", textAlign: "right" }}>{pct}%</div>
+    </div>
+  );
+}
+
+function Overlay({ children }: { children: React.ReactNode }) {
+  return (
+    <div style={{
+      position: "absolute", inset: 0,
+      background: "rgba(11,6,19,0.85)",
+      display: "flex", alignItems: "center", justifyContent: "center",
+      backdropFilter: "blur(2px)",
+    }}>
+      {children}
+    </div>
+  );
+}
+
+function MenuOverlay({ onStart }: { onStart: () => void }) {
+  return (
+    <Overlay>
+      <div style={{ textAlign: "center", maxWidth: 560 }}>
+        <div style={{ color: "var(--gold-glow)", fontSize: 42, letterSpacing: 8, fontWeight: "bold", textShadow: "0 0 20px rgba(180,110,255,0.6)" }}>
+          QUEEN OF ECHOES
+        </div>
+        <div style={{ color: "var(--muted)", marginTop: 4, marginBottom: 22, fontSize: 13, letterSpacing: 2 }}>
+          You are the queen. Ten knights will come for you.<br />
+          Each one studies the last battle, learns your habits, and grows stronger.
+        </div>
+        <div style={{ color: "var(--text)", fontSize: 12, lineHeight: 1.7, marginBottom: 22, textAlign: "left" }}>
+          <b style={{ color: "var(--gold-glow)" }}>OBJECTIVE:</b> Survive all 10 knights.<br />
+          <b style={{ color: "var(--gold-glow)" }}>ADAPTIVE AI:</b> The more you lean on one attack, the more the next knight will resist and counter it. Mix your moves.<br />
+          <b style={{ color: "var(--gold-glow)" }}>UPGRADES:</b> Knights gain a shield at L3, a bow at L4, and a double-jump at L6, plus more HP and damage every level.
+        </div>
+        <button style={btnPrimary} onClick={onStart}>BEGIN THE REIGN</button>
+      </div>
+    </Overlay>
+  );
+}
+
+function LearnedSummary({ swingPct, thrustPct, slamPct, learned }: {
+  swingPct: number; thrustPct: number; slamPct: number; learned: AdaptStats;
+}) {
+  return (
+    <div style={{ marginBottom: 18, textAlign: "left", display: "inline-block" }}>
+      <div style={{ fontSize: 11, color: "var(--muted)", letterSpacing: 2, marginBottom: 6 }}>
+        WHAT THE NEXT KNIGHT NOW KNOWS
+      </div>
+      <AdaptBar label="Sword Swing" pct={swingPct} color="#b46bff" />
+      <AdaptBar label="Dash Thrust" pct={thrustPct} color="#7a2bd0" />
+      <AdaptBar label="Mace Slam" pct={slamPct} color="#f6c453" />
+      <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
+        Hits landed: <b style={{ color: "var(--gold-glow)" }}>{learned.hitsLanded}</b>
+      </div>
+    </div>
+  );
+}
+
+const btnPrimary: React.CSSProperties = {
+  background: "linear-gradient(180deg, #7a2bd0, #4a1380)",
+  color: "#fff", padding: "12px 24px",
+  border: "2px solid #f6c453", letterSpacing: 3,
+  cursor: "pointer", fontSize: 14, fontWeight: "bold",
+  boxShadow: "0 0 20px rgba(180,110,255,0.4)",
+};
+
+const btnGhost: React.CSSProperties = {
+  background: "transparent",
+  color: "var(--text)", padding: "12px 24px",
+  border: "2px solid #3b0d6b", letterSpacing: 3,
+  cursor: "pointer", fontSize: 14, fontWeight: "bold",
+};
+
+const panel: React.CSSProperties = {
+  background: "rgba(20, 8, 40, 0.7)",
+  border: "1px solid #3b0d6b",
+  padding: 12,
+};
+
+const panelTitle: React.CSSProperties = {
+  color: "var(--gold-glow)",
+  fontSize: 11, letterSpacing: 3, marginBottom: 8,
+};

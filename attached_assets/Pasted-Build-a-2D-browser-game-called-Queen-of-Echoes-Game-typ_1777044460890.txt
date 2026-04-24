@@ -1,0 +1,93 @@
+Build a 2D browser game called “Queen of Echoes”.
+
+Game type:
+A dark-fantasy 2D action boss-fight game. The player fights through short stages and then faces a gigantic armored queen boss. The twist is that the boss feels like a reflection of the player because her attack style changes based on the player’s behavior.
+
+Core concept:
+The game observes the player during earlier gameplay. It tracks how often the player attacks, dodges, jumps, stays close to danger, and moves aggressively. At the final fight, these stats influence the queen’s behavior. If the player attacks often, the queen becomes more aggressive. If the player dodges often, she dashes and retreats more. If the player stays close, she uses more area attacks.
+
+Technology:
+Use HTML, CSS, and JavaScript with Canvas. Keep everything in a simple playable web game.
+
+Visual style:
+16-bit inspired pixel-art dark fantasy. The queen is huge, armored, helmeted, purple and gold, with a glowing sword and mace. The world should feel like a ruined gothic castle mixed with magical purple energy.
+
+Player:
+A small warrior controlled by keyboard.
+Controls:
+A/D or arrow keys = move left/right
+W or Space = jump
+Shift = dash/dodge
+J or left mouse = sword attack
+
+Player stats:
+Health: 100
+Attack damage: 5
+Dash has short invulnerability
+Player can move, jump, dash, and attack.
+
+Boss:
+Name: Queen of Echoes.
+She is much larger than the player.
+Health: 300.
+She has three attacks:
+
+1. Sword Swing
+Basic close-range attack.
+Damage: 5% of player total health.
+Show purple sword arc effect.
+
+2. Dash Thrust
+Queen dashes toward the player and thrusts her sword.
+Damage: 10% of player total health.
+Show purple dash trail.
+
+3. Mace Slam AOE
+Queen slams mace into the floor and creates circular shockwave.
+Damage: 15% of player total health if player is inside range.
+Show expanding purple/gold ring.
+
+Adaptive behavior:
+Track these player values:
+- attackCount
+- dodgeCount
+- jumpCount
+- timeNearBoss
+- damageTaken
+- aggressiveScore
+
+During the boss fight:
+- High attackCount makes queen use Sword Swing more often.
+- High dodgeCount makes queen use Dash Thrust more often.
+- High timeNearBoss makes queen use Mace Slam more often.
+- High jumpCount makes queen occasionally hover/fly.
+This does not need real machine learning. Use simple rules and weighted random attack selection.
+
+Game structure:
+Make a short version first:
+1. Start screen with title and instructions.
+2. Training arena where player can move, attack, dodge, and fight small dummy enemies for 60 seconds while stats are tracked.
+3. Final boss arena.
+4. Victory screen or defeat screen.
+
+Important:
+Make the game playable before making it beautiful.
+Use placeholder pixel rectangles if sprites are not ready.
+Use simple particles, screen shake, health bars, and cooldowns.
+Include clear comments in the code.
+Keep the project small enough to run reliably in Replit.
+
+Required files:
+index.html
+style.css
+script.js
+
+Gameplay feel:
+Fast, readable, dramatic. The final boss should feel powerful and personal, like the player is fighting a queen built from their own habits.
+
+Add:
+- Health bars for player and boss
+- Damage numbers or hit flash
+- Cooldowns for attacks
+- Boss phase 2 below 50% health
+- Restart button

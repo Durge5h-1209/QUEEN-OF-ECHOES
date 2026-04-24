@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #0b0613;
+  --bg-2: #15082a;
+  --purple: #7a2bd0;
+  --purple-glow: #b46bff;
+  --gold: #f6c453;
+  --gold-glow: #ffe28a;
+  --text: #e9d8ff;
+  --muted: #9c83c4;
+  --danger: #ff3b6b;
+  --hp-green: #3ddc84;
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  background: radial-gradient(ellipse at center, #1a0a35 0%, #0b0613 70%);
+  color: var(--text);
+  font-family: 'Courier New', ui-monospace, monospace;
+  overflow: hidden;
+  user-select: none;
+}
+
+button {
+  font-family: inherit;
+}

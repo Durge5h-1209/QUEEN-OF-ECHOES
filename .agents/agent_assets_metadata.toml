@@ -18,6 +18,18 @@ uri = "file://attached_assets/generated_images/knight_sprite_sheet.png"
 type = "image"
 title = "knight sprite sheet"
 
+[[generated]]
+id = "HtZgi0DxNsEHHLqlvOw2I"
+uri = "file://attached_assets/generated_images/knight_sprite_sheet_v2.png"
+type = "image"
+title = "knight sprite sheet v2"
+
+[[generated]]
+id = "u38xyt92Kz2KNtWRvRVyM"
+uri = "file://attached_assets/generated_images/knight_sprite_sheet_v3.png"
+type = "image"
+title = "knight sprite sheet v3"
+
 [[outputs]]
 id = "B6kxcnTYZb-ZpQLUzAPwp"
 uri = "file://attached_assets/generated_images/vampire_queen_boss_sprite_sheet.png"
@@ -29,3 +41,15 @@ id = "khLrWXK2u70lg4vkA7npz"
 uri = "file://attached_assets/generated_images/queen_boss_sprite_sheet_v2.png"
 type = "image"
 title = "Queen Boss Sprite Sheet"
+
+[[outputs]]
+id = "QJ7dD31gKRrQzihti8BeI"
+uri = "file://attached_assets/generated_images/knight_sprite_sheet_v3.png"
+type = "image"
+title = "Knight Sprite Sheet — v3 (closest match)"
+
+[[outputs]]
+id = "i_9Cp-PKJ_D5tkSjgwpKP"
+uri = "file://attached_assets/generated_images/knight_sprite_sheet_v2.png"
+type = "image"
+title = "Knight Sprite Sheet — v2 (alt)"

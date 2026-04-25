@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import queenSpriteUrl from "./assets/queen_idle.png";
-import knightSpriteUrl from "./assets/knight_idle.png";
+import knightIdleUrl from "./assets/knight_idle.png";
+import knightWalkUrl from "./assets/knight_walk.png";
+import knightAttackUrl from "./assets/knight_attack.png";
+import knightJumpUrl from "./assets/knight_jump.png";
+import knightRollUrl from "./assets/knight_roll.png";
+import knightBowUrl from "./assets/knight_bow.png";
 
 /* =========================================================
  * QUEEN OF ECHOES
@@ -246,8 +251,11 @@ export default function Game() {
   const tickRef = useRef(0);
   const queenImgRef = useRef<HTMLImageElement | null>(null);
   const queenImgReadyRef = useRef(false);
-  const knightImgRef = useRef<HTMLImageElement | null>(null);
-  const knightImgReadyRef = useRef(false);
+  type KnightSpriteKey = "idle" | "walk" | "attack" | "jump" | "roll" | "bow";
+  const knightSpritesRef = useRef<Record<KnightSpriteKey, HTMLImageElement | null>>({
+    idle: null, walk: null, attack: null, jump: null, roll: null, bow: null,
+  });
+  const knightSpritesReadyRef = useRef(false);
   const fireballsRef = useRef<Fireball[]>([]);
   const poisonRef = useRef<Poison[]>([]);
 
@@ -257,9 +265,25 @@ export default function Game() {
     q.src = queenSpriteUrl;
     q.onload = () => { queenImgRef.current = q; queenImgReadyRef.current = true; };
 
-    const k = new Image();
-    k.src = knightSpriteUrl;
-    k.onload = () => { knightImgRef.current = k; knightImgReadyRef.current = true; };
+    const knightUrls: Record<KnightSpriteKey, string> = {
+      idle: knightIdleUrl,
+      walk: knightWalkUrl,
+      attack: knightAttackUrl,
+      jump: knightJumpUrl,
+      roll: knightRollUrl,
+      bow: knightBowUrl,
+    };
+    let loaded = 0;
+    const total = Object.keys(knightUrls).length;
+    (Object.keys(knightUrls) as KnightSpriteKey[]).forEach((key) => {
+      const img = new Image();
+      img.src = knightUrls[key];
+      img.onload = () => {
+        knightSpritesRef.current[key] = img;
+        loaded++;
+        if (loaded === total) knightSpritesReadyRef.current = true;
+      };
+    });
   }, []);
 
   // ---------- keyboard ----------
@@ -1220,55 +1244,61 @@ export default function Game() {
       ctx.fill();
     }
 
+    // ---- pick sprite by state ----
+    let spriteKey: KnightSpriteKey = "idle";
+    if (k.state === "approach" || k.state === "retreat") {
+      // step animation: alternate walk/idle every 8 frames
+      spriteKey = Math.floor(tickRef.current / 8) % 2 === 0 ? "walk" : "idle";
+    } else if (k.state === "attack") {
+      spriteKey = "attack";
+    } else if (k.state === "shoot") {
+      spriteKey = "bow";
+    } else if (k.state === "dodge") {
+      // tucked roll if airborne or has dodge invuln, else walk for sidestep
+      spriteKey = !k.onGround || k.invuln > 0 ? "roll" : "walk";
+    } else if (k.state === "cast") {
+      spriteKey = "idle";
+    } else if (!k.onGround) {
+      // generic airborne: use jump or walk if jump sprite cluttered
+      spriteKey = "walk";
+    } else {
+      spriteKey = "idle";
+    }
+
     // ---- main sprite ----
-    if (knightImgReadyRef.current && knightImgRef.current) {
-      const img = knightImgRef.current;
+    const sprite = knightSpritesRef.current[spriteKey];
+    if (sprite) {
+      // Render the sprite preserving its natural aspect ratio,
+      // anchored to the bottom-center of the hitbox at display height ~k.h+10
+      const displayH = k.h + 10;
+      const aspect = sprite.naturalWidth / sprite.naturalHeight;
+      const displayW = displayH * aspect;
+      const cx = ox + k.w / 2;
+      const bottom = oy + k.h;
       ctx.save();
-      ctx.translate(ox + k.w / 2, oy + k.h / 2);
-      // sprite was drawn facing right; flip when facing left
+      ctx.translate(cx, bottom - displayH / 2);
+      // sprite faces right by default; flip when facing left
       ctx.scale(k.facing, 1);
-      // L4+ tint slightly darker (heavier armor)
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(sprite, -displayW / 2, -displayH / 2, displayW, displayH);
+
       if (k.hitFlash > 0) {
-        ctx.drawImage(img, -k.w / 2, -k.h / 2, k.w, k.h);
         ctx.globalCompositeOperation = "source-atop";
-        ctx.fillStyle = "rgba(255,255,255,0.75)";
-        ctx.fillRect(-k.w / 2, -k.h / 2, k.w, k.h);
-      } else {
-        ctx.drawImage(img, -k.w / 2, -k.h / 2, k.w, k.h);
-        if (k.level >= 4) {
-          ctx.globalCompositeOperation = "source-atop";
-          ctx.fillStyle = "rgba(20, 10, 30, 0.28)";
-          ctx.fillRect(-k.w / 2, -k.h / 2, k.w, k.h);
-          // gold trim accent appears at L4+
-          ctx.globalCompositeOperation = "source-atop";
-          ctx.fillStyle = "rgba(246, 196, 83, 0.18)";
-          ctx.fillRect(-k.w / 2, -k.h / 2, k.w, k.h);
-        }
+        ctx.fillStyle = "rgba(255,255,255,0.7)";
+        ctx.fillRect(-displayW / 2, -displayH / 2, displayW, displayH);
+      } else if (k.level >= 4) {
+        // L4+ heavier-armor dark/gold tint
+        ctx.globalCompositeOperation = "source-atop";
+        ctx.fillStyle = "rgba(20, 10, 30, 0.22)";
+        ctx.fillRect(-displayW / 2, -displayH / 2, displayW, displayH);
+        ctx.fillStyle = "rgba(246, 196, 83, 0.12)";
+        ctx.fillRect(-displayW / 2, -displayH / 2, displayW, displayH);
       }
       ctx.restore();
     } else {
       // fallback rectangle while sprite loads
       ctx.fillStyle = k.hitFlash > 0 ? "#ffffff" : "#9aa0a8";
       ctx.fillRect(ox, oy + 16, k.w, k.h - 16);
-    }
-
-    // L4+ visible bow held to the side when at range or shooting
-    if (k.hasBow && (k.state === "shoot" || k.state === "approach" || k.state === "retreat")) {
-      const bx = ox + (k.facing === 1 ? k.w - 4 : -6);
-      const by = oy + 24;
-      ctx.strokeStyle = "#6b3a18";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(bx, by);
-      ctx.quadraticCurveTo(bx + k.facing * 10, by + 18, bx, by + 36);
-      ctx.stroke();
-      // bow string
-      ctx.strokeStyle = "rgba(220,220,220,0.7)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(bx, by);
-      ctx.lineTo(bx, by + 36);
-      ctx.stroke();
     }
 
     // dodge afterimage flash

@@ -6,8 +6,20 @@ uri = "file://attached_assets/generated_images/vampire_queen_boss_sprite_sheet.p
 type = "image"
 title = "generated_image"
 
+[[generated]]
+id = "oGAnLuxJR2SVsyUuutpK9"
+uri = "file://attached_assets/generated_images/queen_boss_sprite_sheet_v2.png"
+type = "image"
+title = "queen boss sprite sheet"
+
 [[outputs]]
 id = "B6kxcnTYZb-ZpQLUzAPwp"
 uri = "file://attached_assets/generated_images/vampire_queen_boss_sprite_sheet.png"
 type = "image"
 title = "Vampire Queen Boss — 16-bit Sprite Sheet"
+
+[[outputs]]
+id = "khLrWXK2u70lg4vkA7npz"
+uri = "file://attached_assets/generated_images/queen_boss_sprite_sheet_v2.png"
+type = "image"
+title = "Queen Boss Sprite Sheet"

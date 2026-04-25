@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import queenSpriteUrl from "./assets/queen_idle.png";
+import knightSpriteUrl from "./assets/knight_idle.png";
 
 /* =========================================================
  * QUEEN OF ECHOES
@@ -44,28 +45,42 @@ type Knight = {
   facing: 1 | -1;
   onGround: boolean;
   // Behaviour
-  state: "idle" | "approach" | "attack" | "retreat" | "dodge" | "block" | "shoot" | "shield_bash";
+  state: "idle" | "approach" | "attack" | "retreat" | "dodge" | "shoot" | "cast";
   stateTimer: number;
   attackCd: number;
   dodgeCd: number;
-  blockCd: number;
   shootCd: number;
+  castCd: number;
   invuln: number;
   hitFlash: number;
+  magicFlash: number;
   // Adaptive learned tolerances - reduce dmg from over-used attacks
   resist: { swing: number; thrust: number; slam: number };
   // Level-driven upgrades
+  level: number;
   speed: number;
   damage: number;
+  dodgeChance: number; // 0..1
+  hasJump: boolean;
   hasBow: boolean;
-  hasShield: boolean;
-  hasDoubleJump: boolean;
+  hasMagic: boolean;
   jumpsLeft: number;
   // Predictions (learned)
   preferredDodgeDir: -1 | 1;
 };
 
-type Arrow = { x: number; y: number; vx: number; vy: number; life: number; damage: number };
+type Arrow = {
+  x: number; y: number; vx: number; vy: number;
+  life: number; damage: number;
+  poison: boolean; // poison arrows tick DoT after 3s
+};
+
+type Fireball = {
+  x: number; y: number; vx: number; vy: number;
+  life: number; damage: number; r: number;
+};
+
+type Poison = { remaining: number; tickAt: number; damage: number; };
 
 type GameState = "menu" | "intro" | "playing" | "levelClear" | "victory" | "defeat";
 
@@ -93,6 +108,19 @@ const CFG = {
     thrustCd: 60,
     slamCd: 110,
   },
+  knight: {
+    w: 44,
+    h: 80,
+    jumpV: 14,
+    // Sword damage = 5% of queen max HP
+    swordDmgPct: 0.05,
+    // Poison: 5% direct, then 15% DoT after 3s (180 frames @ 60fps)
+    poisonDirectPct: 0.05,
+    poisonDotPct: 0.15,
+    poisonDelay: 180,
+    // Fireball
+    fireballDmgPct: 0.12,
+  },
 };
 
 // ---------- helpers ----------
@@ -102,10 +130,27 @@ const dist = (ax: number, ay: number, bx: number, by: number) =>
   Math.hypot(ax - bx, ay - by);
 
 function makeKnight(level: number, learned: AdaptStats): Knight {
-  // Level scaling
-  const maxHp = 60 + level * 35;
+  // ---- HP progression per the spec ----
+  // L1-3: base HP, gentle ramp.
+  // L4-6: +25% HP from L3 baseline.
+  // L7-9: +25% again.
+  // L10:  hard target = 1.5 * queen max HP.
+  const QHP = CFG.queen.maxHp;
+  const baseHp = 100 + level * 20;          // L1=120, L3=160
+  let maxHp: number;
+  if (level <= 3) {
+    maxHp = baseHp;                          // 120, 140, 160
+  } else if (level <= 6) {
+    maxHp = baseHp * 1.25;                   // ~225 .. ~275
+  } else if (level <= 9) {
+    maxHp = baseHp * 1.55;                   // ~372 .. ~434
+  } else {
+    maxHp = QHP * 1.5;                       // L10: 750
+  }
+
   const speed = 2.0 + level * 0.25;
-  const damage = 4 + level * 1.6;
+  // Sword damage = 5% of queen max HP, scales mildly per level
+  const damage = QHP * CFG.knight.swordDmgPct * (1 + (level - 1) * 0.05);
 
   // Resistances grow as the queen leans on one attack
   const total =
@@ -119,16 +164,15 @@ function makeKnight(level: number, learned: AdaptStats): Knight {
     slam: clamp(learned.attemptsByAttack.slam / total - 0.2, 0, 0.6),
   };
 
-  // Knight gets dodge bias toward whichever side the queen attacks from most
   const preferredDodgeDir: -1 | 1 = Math.random() < 0.5 ? -1 : 1;
 
   return {
     x: 800,
-    y: GROUND_Y - 60,
+    y: GROUND_Y - CFG.knight.h,
     vx: 0,
     vy: 0,
-    w: 28,
-    h: 60,
+    w: CFG.knight.w,
+    h: CFG.knight.h,
     hp: maxHp,
     maxHp,
     facing: -1,
@@ -137,17 +181,20 @@ function makeKnight(level: number, learned: AdaptStats): Knight {
     stateTimer: 0,
     attackCd: 30,
     dodgeCd: 0,
-    blockCd: 0,
-    shootCd: 60,
+    shootCd: 90,
+    castCd: 200,
     invuln: 0,
     hitFlash: 0,
+    magicFlash: 0,
     resist,
+    level,
     speed,
     damage,
+    dodgeChance: level >= 4 ? 0.2 : 0,
+    hasJump: level >= 4,
     hasBow: level >= 4,
-    hasShield: level >= 3,
-    hasDoubleJump: level >= 6,
-    jumpsLeft: level >= 6 ? 2 : 1,
+    hasMagic: level >= 7,
+    jumpsLeft: 1,
     preferredDodgeDir,
   };
 }
@@ -199,15 +246,20 @@ export default function Game() {
   const tickRef = useRef(0);
   const queenImgRef = useRef<HTMLImageElement | null>(null);
   const queenImgReadyRef = useRef(false);
+  const knightImgRef = useRef<HTMLImageElement | null>(null);
+  const knightImgReadyRef = useRef(false);
+  const fireballsRef = useRef<Fireball[]>([]);
+  const poisonRef = useRef<Poison[]>([]);
 
-  // Load the queen sprite once
+  // Load sprites once
   useEffect(() => {
-    const img = new Image();
-    img.src = queenSpriteUrl;
-    img.onload = () => {
-      queenImgRef.current = img;
-      queenImgReadyRef.current = true;
-    };
+    const q = new Image();
+    q.src = queenSpriteUrl;
+    q.onload = () => { queenImgRef.current = q; queenImgReadyRef.current = true; };
+
+    const k = new Image();
+    k.src = knightSpriteUrl;
+    k.onload = () => { knightImgRef.current = k; knightImgReadyRef.current = true; };
   }, []);
 
   // ---------- keyboard ----------
@@ -329,74 +381,48 @@ export default function Game() {
     // Cooldowns tick
     if (k.attackCd > 0) k.attackCd--;
     if (k.dodgeCd > 0) k.dodgeCd--;
-    if (k.blockCd > 0) k.blockCd--;
     if (k.shootCd > 0) k.shootCd--;
+    if (k.castCd > 0) k.castCd--;
     if (k.invuln > 0) k.invuln--;
     if (k.hitFlash > 0) k.hitFlash--;
+    if (k.magicFlash > 0) k.magicFlash--;
     k.stateTimer--;
 
     // ----- ANTICIPATION (the "learning"): if queen is mid-attack, react -----
     const queenIsThrusting = q.dashing > 0;
     const queenIsSlamWindup = q.slamCd > CFG.queen.slamCd - 8 && q.slamCd < CFG.queen.slamCd;
-    // detect a recently spawned slam shockwave
     const liveSlam = shockwavesRef.current.find((s) => !s.hit && s.r < 80);
     const liveArc = swordArcsRef.current.find((s) => !s.hit && s.life > 6);
 
-    // Knight's learned habits: more weight on its most-seen queen attack
-    const total =
-      learnedRef.current.attemptsByAttack.swing +
-      learnedRef.current.attemptsByAttack.thrust +
-      learnedRef.current.attemptsByAttack.slam +
-      1;
-    const swingWeight = learnedRef.current.attemptsByAttack.swing / total;
-    const thrustWeight = learnedRef.current.attemptsByAttack.thrust / total;
-    const slamWeight = learnedRef.current.attemptsByAttack.slam / total;
-
-    // ----- REACTIVE BEHAVIOUR -----
-    // 1) Dodge an active dash thrust: jump or sidestep
-    if (queenIsThrusting && distance < 260 && k.dodgeCd <= 0) {
-      // A knight that has seen many thrusts has better timing
-      const dodgeChance = 0.35 + thrustWeight * 0.6;
-      if (Math.random() < dodgeChance) {
-        k.state = "dodge";
-        k.stateTimer = 18;
-        k.dodgeCd = 50;
-        k.invuln = 12;
-        // sidestep away from queen
-        k.vx = -k.facing * (k.speed + 4);
-        if (k.onGround) {
-          k.vy = -10;
-          k.onGround = false;
+    // ----- REACTIVE BEHAVIOUR (dodge/jump only at L4+) -----
+    if (k.dodgeChance > 0) {
+      // 1) Dash thrust incoming: roll out
+      if (queenIsThrusting && distance < 260 && k.dodgeCd <= 0) {
+        if (Math.random() < k.dodgeChance) {
+          k.state = "dodge";
+          k.stateTimer = 18;
+          k.dodgeCd = 50;
+          k.invuln = 14;
+          k.vx = -k.facing * (k.speed + 4);
         }
       }
-    }
-
-    // 2) AOE shockwave: jump out
-    if ((queenIsSlamWindup || liveSlam) && k.onGround && k.dodgeCd <= 0) {
-      const jumpChance = 0.5 + slamWeight * 0.5;
-      if (Math.random() < jumpChance) {
-        k.vy = -CFG.queen.jumpV * 0.95;
-        k.onGround = false;
-        k.jumpsLeft = (k.hasDoubleJump ? 2 : 1) - 1;
-        k.dodgeCd = 30;
-        k.state = "dodge";
-        k.stateTimer = 20;
+      // 2) AOE shockwave incoming: jump out (requires hasJump)
+      if ((queenIsSlamWindup || liveSlam) && k.hasJump && k.onGround && k.dodgeCd <= 0) {
+        if (Math.random() < 0.5 + k.dodgeChance) {
+          k.vy = -CFG.knight.jumpV;
+          k.onGround = false;
+          k.dodgeCd = 30;
+          k.state = "dodge";
+          k.stateTimer = 20;
+        }
       }
-    }
-
-    // 3) Sword arc nearby: block (if has shield) or backstep
-    if (liveArc && distance < 180) {
-      const reactChance = 0.4 + swingWeight * 0.5;
-      if (Math.random() < reactChance) {
-        if (k.hasShield && k.blockCd <= 0) {
-          k.state = "block";
-          k.stateTimer = 16;
-          k.blockCd = 40;
-          k.invuln = 10;
-        } else if (k.dodgeCd <= 0) {
+      // 3) Sword arc incoming: backstep dodge
+      if (liveArc && distance < 180 && k.dodgeCd <= 0) {
+        if (Math.random() < k.dodgeChance + 0.2) {
           k.state = "dodge";
           k.stateTimer = 14;
           k.dodgeCd = 30;
+          k.invuln = 10;
           k.vx = -k.facing * (k.speed + 3);
         }
       }
@@ -404,25 +430,24 @@ export default function Game() {
 
     // ----- DEFAULT BEHAVIOUR -----
     if (k.stateTimer <= 0) {
-      // Choose a state based on distance
-      if (k.hasBow && distance > 280 && k.shootCd <= 0) {
+      // Magic cast (L7+): heavy ranged threat at any distance
+      if (k.hasMagic && k.castCd <= 0 && distance > 140 && Math.random() < 0.35) {
+        k.state = "cast";
+        k.stateTimer = 36;
+        k.castCd = 240;
+      }
+      // Bow shot (L4+): from far away, fires a 5-arrow poison volley
+      else if (k.hasBow && distance > 240 && k.shootCd <= 0) {
         k.state = "shoot";
-        k.stateTimer = 28;
-        k.shootCd = 90;
+        k.stateTimer = 30;
+        k.shootCd = 130;
       } else if (distance > 90) {
         k.state = "approach";
         k.stateTimer = 30;
       } else if (k.attackCd <= 0) {
-        // Knight performs an attack
-        if (k.hasShield && Math.random() < 0.3) {
-          k.state = "shield_bash";
-          k.stateTimer = 24;
-          k.attackCd = 50;
-        } else {
-          k.state = "attack";
-          k.stateTimer = 18;
-          k.attackCd = 35;
-        }
+        k.state = "attack";
+        k.stateTimer = 18;
+        k.attackCd = 35;
       } else {
         k.state = "retreat";
         k.stateTimer = 18;
@@ -436,7 +461,7 @@ export default function Game() {
       k.vx = -k.facing * (k.speed * 0.7);
     } else if (k.state === "attack") {
       k.vx *= 0.6;
-      // mid-frame swing
+      // mid-frame sword chop
       if (k.stateTimer === 9 && distance < 120) {
         const dmg = Math.max(1, k.damage);
         if (q.invuln <= 0) {
@@ -448,42 +473,59 @@ export default function Game() {
           shake(3);
         }
       }
-    } else if (k.state === "shield_bash") {
-      k.vx = k.facing * (k.speed + 1);
-      if (k.stateTimer === 12 && distance < 110) {
-        const dmg = Math.max(2, k.damage * 1.5);
-        if (q.invuln <= 0) {
-          q.hp -= dmg;
-          q.hitFlash = 10;
-          q.invuln = 8;
-          floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(dmg)}`, "#ffaa66");
-          burst(q.x + q.w / 2, q.y + 60, "#ffaa66", 10, 5);
-          shake(5);
-          // Knight's bash also pushes the queen back
-          q.vx = k.facing * 6;
-        }
-      }
     } else if (k.state === "shoot") {
-      k.vx *= 0.4;
+      k.vx *= 0.3;
+      // Release at frame 16: 5 poison arrows in a spread
+      if (k.stateTimer === 16) {
+        const ax = k.x + k.w / 2;
+        const ay = k.y + 24;
+        const tx = q.x + q.w / 2;
+        const ty = q.y + q.h / 2;
+        const baseAng = Math.atan2(ty - ay, tx - ax);
+        const speed = 9;
+        const directDmg = CFG.queen.maxHp * CFG.knight.poisonDirectPct;
+        for (let i = 0; i < 5; i++) {
+          // Spread the 5 arrows randomly around the aim line
+          const jitter = rand(-0.45, 0.45);
+          const ang = baseAng + jitter;
+          arrowsRef.current.push({
+            x: ax, y: ay,
+            vx: Math.cos(ang) * speed,
+            vy: Math.sin(ang) * speed - 0.5,
+            life: 90,
+            damage: directDmg,
+            poison: true,
+          });
+        }
+        burst(ax, ay, "#7aff8a", 10, 4);
+      }
+    } else if (k.state === "cast") {
+      k.vx *= 0.2;
+      // Charge windup glow first half, release at frame 14
+      if (k.stateTimer > 18) {
+        k.magicFlash = 20;
+      }
       if (k.stateTimer === 14) {
         const ax = k.x + k.w / 2;
-        const ay = k.y + 18;
+        const ay = k.y + 30;
         const tx = q.x + q.w / 2;
         const ty = q.y + q.h / 2;
         const ang = Math.atan2(ty - ay, tx - ax);
-        const speed = 9;
-        arrowsRef.current.push({
+        const speed = 7;
+        const dmg = CFG.queen.maxHp * CFG.knight.fireballDmgPct;
+        fireballsRef.current.push({
           x: ax, y: ay,
           vx: Math.cos(ang) * speed,
           vy: Math.sin(ang) * speed,
-          life: 80, damage: Math.max(2, k.damage * 0.7),
+          life: 120,
+          damage: dmg,
+          r: 14,
         });
-        burst(ax, ay, "#ffcc66", 4, 2);
+        burst(ax, ay, "#5aaaff", 18, 5);
+        burst(ax, ay, "#ffffff", 8, 3);
       }
     } else if (k.state === "dodge") {
       k.vx *= 0.95;
-    } else if (k.state === "block") {
-      k.vx *= 0.4;
     } else {
       k.vx *= 0.7;
     }
@@ -600,7 +642,7 @@ export default function Game() {
           k.vy = 0;
           if (!k.onGround) {
             k.onGround = true;
-            k.jumpsLeft = k.hasDoubleJump ? 2 : 1;
+            k.jumpsLeft = 1;
           }
         } else {
           k.onGround = false;
@@ -672,6 +714,16 @@ export default function Game() {
           a.x += a.vx; a.y += a.vy;
           a.vy += 0.05;
           a.life--;
+          // Poison arrow trail (every couple frames)
+          if (a.poison && tickRef.current % 2 === 0) {
+            particlesRef.current.push({
+              x: a.x, y: a.y,
+              vx: rand(-0.4, 0.4), vy: rand(-0.4, 0.2),
+              life: 22, maxLife: 22,
+              color: "rgba(120, 230, 110, 0.85)",
+              size: 2, gravity: 0.04,
+            });
+          }
           if (
             a.x > q.x && a.x < q.x + q.w &&
             a.y > q.y && a.y < q.y + q.h
@@ -680,14 +732,88 @@ export default function Game() {
               q.hp -= a.damage;
               q.hitFlash = 8;
               q.invuln = 6;
-              floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(a.damage)}`, "#ffcc66");
-              burst(a.x, a.y, "#ffcc66", 8, 4);
+              const col = a.poison ? "#7aff8a" : "#ffcc66";
+              floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(a.damage)}`, col);
+              burst(a.x, a.y, col, 10, 4);
               shake(2);
+              // Apply poison: 15% HP DoT after 3 seconds
+              if (a.poison) {
+                poisonRef.current.push({
+                  remaining: 1,
+                  tickAt: tickRef.current + CFG.knight.poisonDelay,
+                  damage: CFG.queen.maxHp * CFG.knight.poisonDotPct,
+                });
+              }
             }
             a.life = 0;
           }
         }
         arrowsRef.current = arrowsRef.current.filter((a) => a.life > 0 && a.x > -20 && a.x < W + 20 && a.y < H);
+
+        // ----- FIREBALLS (knight magic, L7+) -----
+        for (const f of fireballsRef.current) {
+          f.x += f.vx; f.y += f.vy;
+          f.vy += 0.04;
+          f.life--;
+          // trail
+          if (tickRef.current % 2 === 0) {
+            particlesRef.current.push({
+              x: f.x + rand(-3, 3), y: f.y + rand(-3, 3),
+              vx: rand(-0.6, 0.6), vy: rand(-0.6, 0.6),
+              life: 18, maxLife: 18,
+              color: Math.random() < 0.5 ? "rgba(120, 180, 255, 0.9)" : "rgba(255, 220, 255, 0.8)",
+              size: 3, gravity: -0.02,
+            });
+          }
+          // hit on queen
+          const cx = q.x + q.w / 2;
+          const cy = q.y + q.h / 2;
+          if (dist(f.x, f.y, cx, cy) < f.r + Math.min(q.w, q.h) / 2 - 10) {
+            if (q.invuln <= 0) {
+              q.hp -= f.damage;
+              q.hitFlash = 14;
+              q.invuln = 12;
+              floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(f.damage)}`, "#9ad0ff");
+              burst(f.x, f.y, "#5aaaff", 30, 7);
+              burst(f.x, f.y, "#ffffff", 14, 4);
+              shake(8);
+            }
+            f.life = 0;
+          }
+          // hit ground
+          if (f.y > GROUND_Y - 5) {
+            burst(f.x, GROUND_Y, "#5aaaff", 18, 5);
+            shake(4);
+            f.life = 0;
+          }
+        }
+        fireballsRef.current = fireballsRef.current.filter((f) => f.life > 0 && f.x > -30 && f.x < W + 30);
+
+        // ----- POISON DoT ticking on queen -----
+        for (const p of poisonRef.current) {
+          if (p.remaining > 0 && tickRef.current >= p.tickAt) {
+            // burst tick
+            q.hp -= p.damage;
+            q.hitFlash = 12;
+            floatText(q.x + q.w / 2, q.y + 30, `POISON -${Math.round(p.damage)}`, "#7aff8a");
+            burst(q.x + q.w / 2, q.y + q.h / 2, "#7aff8a", 24, 6);
+            shake(5);
+            p.remaining = 0;
+          }
+        }
+        // Continuous green drip on queen while any poison is pending
+        const hasPoison = poisonRef.current.some((p) => p.remaining > 0);
+        if (hasPoison && tickRef.current % 4 === 0) {
+          particlesRef.current.push({
+            x: q.x + q.w / 2 + rand(-q.w / 3, q.w / 3),
+            y: q.y + 60 + rand(0, q.h / 2),
+            vx: rand(-0.2, 0.2), vy: rand(0.4, 1.2),
+            life: 30, maxLife: 30,
+            color: "rgba(120, 230, 110, 0.85)",
+            size: 2, gravity: 0.05,
+          });
+        }
+        poisonRef.current = poisonRef.current.filter((p) => p.remaining > 0);
 
         // ----- WIN / LOSE -----
         if (k.hp <= 0) {
@@ -737,6 +863,7 @@ export default function Game() {
         drawShockwaves(ctx);
         drawSwordArcs(ctx);
         drawArrows(ctx);
+        drawFireballs(ctx);
         drawKnight(ctx, k);
         drawQueen(ctx, q);
         drawParticles(ctx);
@@ -1070,44 +1197,97 @@ export default function Game() {
     // shadow
     ctx.fillStyle = "rgba(0,0,0,0.5)";
     ctx.beginPath();
-    ctx.ellipse(ox + k.w / 2, GROUND_Y + 4, k.w * 0.8, 5, 0, 0, Math.PI * 2);
+    ctx.ellipse(ox + k.w / 2, GROUND_Y + 4, k.w * 0.6, 5, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // body
-    ctx.fillStyle = k.hitFlash > 0 ? "#ffffff" : "#9aa0a8";
-    ctx.fillRect(ox, oy + 16, k.w, k.h - 16);
-    // helmet
-    ctx.fillStyle = "#5a6068";
-    ctx.fillRect(ox + 2, oy, k.w - 4, 18);
-    ctx.fillStyle = "#ffea7a";
-    ctx.fillRect(ox + 6, oy + 6, k.w - 12, 3);
-    // shield
-    if (k.hasShield) {
-      const sx = ox + (k.facing === 1 ? -6 : k.w);
-      ctx.fillStyle = "#3a76d3";
-      ctx.fillRect(sx, oy + 22, 6, 26);
-      ctx.fillStyle = "#ffea7a";
-      ctx.fillRect(sx + 1, oy + 32, 4, 4);
+    // L7+ magic charge halo (when casting or recently cast)
+    if (k.hasMagic && (k.state === "cast" || k.magicFlash > 0)) {
+      const r = 30 + Math.sin(tickRef.current * 0.4) * 4;
+      const g = ctx.createRadialGradient(ox + k.w / 2, oy + k.h * 0.5, 4, ox + k.w / 2, oy + k.h * 0.5, r);
+      g.addColorStop(0, "rgba(120, 200, 255, 0.7)");
+      g.addColorStop(1, "rgba(120, 200, 255, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(ox + k.w / 2, oy + k.h * 0.5, r, 0, Math.PI * 2);
+      ctx.fill();
     }
-    // sword/bow
-    const wx = ox + (k.facing === 1 ? k.w : -10);
-    if (k.hasBow && k.state === "shoot") {
-      ctx.fillStyle = "#8a5a2a";
-      ctx.fillRect(wx, oy + 18, 4, 28);
+
+    // L4+ heavier-armor dark aura
+    if (k.level >= 4) {
+      ctx.fillStyle = "rgba(40, 20, 60, 0.25)";
+      ctx.beginPath();
+      ctx.ellipse(ox + k.w / 2, oy + k.h * 0.5, k.w * 0.7, k.h * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ---- main sprite ----
+    if (knightImgReadyRef.current && knightImgRef.current) {
+      const img = knightImgRef.current;
+      ctx.save();
+      ctx.translate(ox + k.w / 2, oy + k.h / 2);
+      // sprite was drawn facing right; flip when facing left
+      ctx.scale(k.facing, 1);
+      // L4+ tint slightly darker (heavier armor)
+      if (k.hitFlash > 0) {
+        ctx.drawImage(img, -k.w / 2, -k.h / 2, k.w, k.h);
+        ctx.globalCompositeOperation = "source-atop";
+        ctx.fillStyle = "rgba(255,255,255,0.75)";
+        ctx.fillRect(-k.w / 2, -k.h / 2, k.w, k.h);
+      } else {
+        ctx.drawImage(img, -k.w / 2, -k.h / 2, k.w, k.h);
+        if (k.level >= 4) {
+          ctx.globalCompositeOperation = "source-atop";
+          ctx.fillStyle = "rgba(20, 10, 30, 0.28)";
+          ctx.fillRect(-k.w / 2, -k.h / 2, k.w, k.h);
+          // gold trim accent appears at L4+
+          ctx.globalCompositeOperation = "source-atop";
+          ctx.fillStyle = "rgba(246, 196, 83, 0.18)";
+          ctx.fillRect(-k.w / 2, -k.h / 2, k.w, k.h);
+        }
+      }
+      ctx.restore();
     } else {
-      ctx.fillStyle = "#dcdde0";
-      ctx.fillRect(wx, oy + 8, 4, 36);
-      ctx.fillStyle = "#8a5a2a";
-      ctx.fillRect(wx - 2, oy + 40, 8, 4);
+      // fallback rectangle while sprite loads
+      ctx.fillStyle = k.hitFlash > 0 ? "#ffffff" : "#9aa0a8";
+      ctx.fillRect(ox, oy + 16, k.w, k.h - 16);
     }
-    // dodge/block flash
+
+    // L4+ visible bow held to the side when at range or shooting
+    if (k.hasBow && (k.state === "shoot" || k.state === "approach" || k.state === "retreat")) {
+      const bx = ox + (k.facing === 1 ? k.w - 4 : -6);
+      const by = oy + 24;
+      ctx.strokeStyle = "#6b3a18";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.quadraticCurveTo(bx + k.facing * 10, by + 18, bx, by + 36);
+      ctx.stroke();
+      // bow string
+      ctx.strokeStyle = "rgba(220,220,220,0.7)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx, by + 36);
+      ctx.stroke();
+    }
+
+    // dodge afterimage flash
     if (k.invuln > 0 && k.state === "dodge") {
-      ctx.fillStyle = "rgba(120, 200, 255, 0.4)";
+      ctx.fillStyle = "rgba(120, 200, 255, 0.35)";
       ctx.fillRect(ox - 4, oy - 4, k.w + 8, k.h + 8);
     }
-    if (k.state === "block") {
-      ctx.fillStyle = "rgba(255, 230, 120, 0.5)";
-      ctx.fillRect(ox - 6, oy + 16, k.w + 12, k.h - 16);
+
+    // L7+ casting orb in front of hands
+    if (k.hasMagic && k.state === "cast" && k.stateTimer > 14) {
+      const ox2 = ox + k.w / 2 + k.facing * (k.w / 2 + 4);
+      const oy2 = oy + 32;
+      ctx.shadowColor = "#5aaaff";
+      ctx.shadowBlur = 16;
+      ctx.fillStyle = "#aee0ff";
+      ctx.beginPath();
+      ctx.arc(ox2, oy2, 6 + Math.sin(tickRef.current * 0.6) * 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
     }
   }
 
@@ -1149,11 +1329,51 @@ export default function Game() {
       ctx.save();
       ctx.translate(a.x, a.y);
       ctx.rotate(ang);
-      ctx.fillStyle = "#ffea7a";
-      ctx.fillRect(-10, -1, 20, 2);
-      ctx.fillStyle = "#ffcc66";
-      ctx.fillRect(8, -2, 4, 4);
+      if (a.poison) {
+        // glowing green poison arrow
+        ctx.shadowColor = "#7aff8a";
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = "#7aff8a";
+        ctx.fillRect(-12, -1, 22, 2);
+        ctx.fillStyle = "#bfffc4";
+        ctx.fillRect(8, -2, 5, 4);
+        ctx.shadowBlur = 0;
+        // green fletching
+        ctx.fillStyle = "#3fa84a";
+        ctx.fillRect(-12, -3, 4, 6);
+      } else {
+        ctx.fillStyle = "#ffea7a";
+        ctx.fillRect(-10, -1, 20, 2);
+        ctx.fillStyle = "#ffcc66";
+        ctx.fillRect(8, -2, 4, 4);
+      }
       ctx.restore();
+    }
+  }
+
+  function drawFireballs(ctx: CanvasRenderingContext2D) {
+    for (const f of fireballsRef.current) {
+      // outer glow
+      const g = ctx.createRadialGradient(f.x, f.y, 1, f.x, f.y, f.r * 2.5);
+      g.addColorStop(0, "rgba(170, 220, 255, 0.95)");
+      g.addColorStop(0.5, "rgba(90, 170, 255, 0.55)");
+      g.addColorStop(1, "rgba(90, 170, 255, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r * 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      // core
+      ctx.shadowColor = "#5aaaff";
+      ctx.shadowBlur = 18;
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r * 0.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#aee0ff";
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
     }
   }
 
@@ -1212,6 +1432,8 @@ export default function Game() {
     shockwavesRef.current = [];
     swordArcsRef.current = [];
     arrowsRef.current = [];
+    fireballsRef.current = [];
+    poisonRef.current = [];
 
     stateRef.current = "playing";
     setUiState("playing");
@@ -1421,7 +1643,7 @@ function MenuOverlay({ onStart }: { onStart: () => void }) {
         <div style={{ color: "var(--text)", fontSize: 12, lineHeight: 1.7, marginBottom: 22, textAlign: "left" }}>
           <b style={{ color: "var(--gold-glow)" }}>OBJECTIVE:</b> Survive all 10 knights.<br />
           <b style={{ color: "var(--gold-glow)" }}>ADAPTIVE AI:</b> The more you lean on one attack, the more the next knight will resist and counter it. Mix your moves.<br />
-          <b style={{ color: "var(--gold-glow)" }}>UPGRADES:</b> Knights gain a shield at L3, a bow at L4, and a double-jump at L6, plus more HP and damage every level.
+          <b style={{ color: "var(--gold-glow)" }}>UPGRADES:</b> L1–3 sword only. L4 heavier armor + jump + 20% dodge + poison bow (5-arrow volley, 5% on hit, 15% poison burst after 3s). L7 forbidden magic — searing fireballs. L10 the knight's HP exceeds yours by half again.
         </div>
         <button style={btnPrimary} onClick={onStart}>BEGIN THE REIGN</button>
       </div>

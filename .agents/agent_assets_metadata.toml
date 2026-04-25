@@ -12,6 +12,12 @@ uri = "file://attached_assets/generated_images/queen_boss_sprite_sheet_v2.png"
 type = "image"
 title = "queen boss sprite sheet"
 
+[[generated]]
+id = "wXmy0rxP2T5ujDY5aEfNq"
+uri = "file://attached_assets/generated_images/knight_sprite_sheet.png"
+type = "image"
+title = "knight sprite sheet"
+
 [[outputs]]
 id = "B6kxcnTYZb-ZpQLUzAPwp"
 uri = "file://attached_assets/generated_images/vampire_queen_boss_sprite_sheet.png"

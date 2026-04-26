@@ -122,6 +122,12 @@ const LEVEL_CLEAR_DIALOGUES: Dialogue[] = [
   { queen: "Forgive me. I do not wish this anymore.",  knight: "Then lay down your crown." },        // after L9
 ];
 
+// Final words when the queen finally falls — used in the ending screen.
+const ENDING_DIALOGUE: Dialogue = {
+  queen: "So this is silence... it is not so cruel.",
+  knight: "Sleep, Queen. The echoes are quiet now.",
+};
+
 type AdaptStats = {
   totalSwing: number;
   totalThrust: number;
@@ -168,41 +174,47 @@ const dist = (ax: number, ay: number, bx: number, by: number) =>
   Math.hypot(ax - bx, ay - by);
 
 function makeKnight(level: number, learned: AdaptStats): Knight {
-  // ---- HP progression per the spec ----
-  // L1-3: base HP, gentle ramp.
-  // L4-6: +25% HP from L3 baseline.
-  // L7-9: +25% again.
-  // L10:  hard target = 1.5 * queen max HP.
+  // ---- HP progression: easier early, gradually tougher ----
+  // L1: very gentle. Each level adds a smooth increment.
+  // L10: still the climactic boss.
   const QHP = CFG.queen.maxHp;
-  const baseHp = 100 + level * 20;          // L1=120, L3=160
+  // Smooth curve: ~70 at L1, ~100 at L3, ~165 at L6, ~265 at L9, big jump at L10.
   let maxHp: number;
-  if (level <= 3) {
-    maxHp = baseHp;                          // 120, 140, 160
-  } else if (level <= 6) {
-    maxHp = baseHp * 1.25;                   // ~225 .. ~275
-  } else if (level <= 9) {
-    maxHp = baseHp * 1.55;                   // ~372 .. ~434
+  if (level <= 9) {
+    // Quadratic ramp keeps early levels light and late levels meaty.
+    maxHp = 60 + (level - 1) * 12 + Math.pow(level - 1, 2) * 2.2;
   } else {
-    maxHp = QHP * 1.5;                       // L10: 750
+    maxHp = QHP * 1.4; // L10 boss = 1.4x queen HP (was 1.5x)
   }
 
-  const speed = 2.0 + level * 0.25;
-  // Sword damage = 5% of queen max HP, scales mildly per level
-  const damage = QHP * CFG.knight.swordDmgPct * (1 + (level - 1) * 0.05);
+  // Slower early speed, gradual ramp.
+  const speed = 1.6 + level * 0.22;
 
-  // Resistances grow as the queen leans on one attack
+  // Sword damage: noticeably softer in early levels, climbs steadily.
+  // ~3.5% of queen HP at L1 → ~7% at L10.
+  const dmgPct = 0.035 + (level - 1) * 0.0038;
+  const damage = QHP * dmgPct;
+
+  // Resistances grow as the queen leans on one attack — but with a softer ceiling
+  // and a generous "free" allowance so early fights don't feel punishing.
   const total =
     learned.attemptsByAttack.swing +
     learned.attemptsByAttack.thrust +
     learned.attemptsByAttack.slam +
     1;
+  const resistCeiling = clamp(0.25 + level * 0.035, 0.25, 0.55);
   const resist = {
-    swing: clamp(learned.attemptsByAttack.swing / total - 0.2, 0, 0.6),
-    thrust: clamp(learned.attemptsByAttack.thrust / total - 0.2, 0, 0.6),
-    slam: clamp(learned.attemptsByAttack.slam / total - 0.2, 0, 0.6),
+    swing: clamp(learned.attemptsByAttack.swing / total - 0.3, 0, resistCeiling),
+    thrust: clamp(learned.attemptsByAttack.thrust / total - 0.3, 0, resistCeiling),
+    slam: clamp(learned.attemptsByAttack.slam / total - 0.3, 0, resistCeiling),
   };
 
   const preferredDodgeDir: -1 | 1 = Math.random() < 0.5 ? -1 : 1;
+
+  // Cooldowns: longer pauses early, tighter later → fight feels chill at first.
+  const attackCd = Math.max(30, 80 - level * 4);
+  const shootCd = Math.max(70, 160 - level * 8);
+  const castCd = Math.max(160, 280 - level * 10);
 
   return {
     x: 800,
@@ -217,10 +229,10 @@ function makeKnight(level: number, learned: AdaptStats): Knight {
     onGround: true,
     state: "approach",
     stateTimer: 0,
-    attackCd: 30,
+    attackCd,
     dodgeCd: 0,
-    shootCd: 90,
-    castCd: 200,
+    shootCd,
+    castCd,
     invuln: 0,
     hitFlash: 0,
     magicFlash: 0,
@@ -228,10 +240,11 @@ function makeKnight(level: number, learned: AdaptStats): Knight {
     level,
     speed,
     damage,
-    dodgeChance: level >= 4 ? 0.2 : 0,
-    hasJump: level >= 4,
-    hasBow: level >= 4,
-    hasMagic: level >= 7,
+    // Push abilities one level later than before so early fights are simpler.
+    dodgeChance: level >= 5 ? Math.min(0.28, 0.12 + (level - 5) * 0.04) : 0,
+    hasJump: level >= 5,
+    hasBow: level >= 5,
+    hasMagic: level >= 8,
     jumpsLeft: 1,
     preferredDodgeDir,
   };
@@ -283,6 +296,8 @@ export default function Game() {
   const respawnLockRef = useRef(0); // frames of "respawn invulnerability"
   const advanceLevelAtRef = useRef<number | null>(null); // tickRef.current at which to start the next level
   const knightDeadRef = useRef(false); // suppress further hit logic between knight death and next level
+  const queenDeathAtRef = useRef<number | null>(null); // tickRef.current at which to show ending overlay
+  const queenDeadRef = useRef(false); // queen has died — playing out ending sequence
   const knightRef = useRef<Knight>(makeKnight(1, emptyAdapt()));
   const particlesRef = useRef<Particle[]>([]);
   const textsRef = useRef<FloatingText[]>([]);
@@ -945,50 +960,54 @@ export default function Game() {
           // dialogue keeps playing during the new fight; that's fine
         }
 
-        if (q.hp <= 0 && respawnLockRef.current <= 0) {
-          // ----- AUTO RESPAWN with dialogue -----
-          deathsRef.current++;
-          const idx = Math.min(deathsRef.current - 1, DEATH_DIALOGUES.length - 1);
-          const line = DEATH_DIALOGUES[idx];
-          dialogueRef.current = { queen: line.queen, knight: line.knight, life: 300, maxLife: 300 };
-
-          // Big death burst, then fully reset the level state (queen + knight)
-          sfx.queenDeath();
-          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(180, 110, 255, 0.9)", 40, 9);
-          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(255, 80, 120, 0.9)", 30, 7);
-          shake(20);
-
-          // Reset queen
-          q.hp = q.maxHp;
-          q.x = 200;
-          q.y = GROUND_Y - q.h;
+        if (q.hp <= 0 && !queenDeadRef.current) {
+          // ----- QUEEN DEATH → ENDING SEQUENCE -----
+          queenDeadRef.current = true;
+          q.hp = 0;
           q.vx = 0;
           q.vy = 0;
-          q.swingCd = 0;
-          q.thrustCd = 0;
-          q.slamCd = 0;
           q.flying = false;
-          q.flyTimer = 0;
           q.dashing = 0;
-          q.invuln = 90;        // brief mercy invuln after respawn
-          q.deathFlash = 24;
           q.swingAnim = 0;
           q.slamAnim = 0;
-          respawnLockRef.current = 30;
+          q.deathFlash = 60;        // longer red veil for the death moment
+          q.invuln = 9999;          // can't be hit again
+          k.invuln = 9999;          // freeze knight from further attacks
 
-          // Reset the knight too so the player has a clean retry
-          knightRef.current = makeKnight(levelRef.current, learnedRef.current);
-          setUiKnightHp(knightRef.current.hp);
-          setUiKnightMax(knightRef.current.maxHp);
+          // Show the final words
+          dialogueRef.current = {
+            queen: ENDING_DIALOGUE.queen,
+            knight: ENDING_DIALOGUE.knight,
+            life: 360,
+            maxLife: 360,
+          };
 
-          // Clear in-flight projectiles
+          // Big death burst
+          sfx.queenDeath();
+          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(180, 110, 255, 0.9)", 50, 10);
+          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(255, 80, 120, 0.9)", 40, 8);
+          burst(q.x + q.w / 2, q.y + q.h / 2, "#ffffff", 24, 6);
+          shake(28);
+
+          // Clear in-flight projectiles so nothing keeps moving
           arrowsRef.current = [];
           fireballsRef.current = [];
           poisonRef.current = [];
           shockwavesRef.current = [];
           swordArcsRef.current = [];
 
-          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(180, 110, 255, 0.7)", 30, 6);
+          // Schedule the ending screen to appear after the death animation plays out
+          queenDeathAtRef.current = tickRef.current + 240; // ~4s @ 60fps
+        }
+
+        // Ending screen scheduler (after queen death animation + dialogue)
+        if (
+          queenDeathAtRef.current != null &&
+          tickRef.current >= queenDeathAtRef.current
+        ) {
+          queenDeathAtRef.current = null;
+          stateRef.current = "defeat";
+          setUiState("defeat");
         }
 
         // sync UI hp every few frames
@@ -1747,6 +1766,8 @@ export default function Game() {
     respawnLockRef.current = 0;
     advanceLevelAtRef.current = null;
     knightDeadRef.current = false;
+    queenDeathAtRef.current = null;
+    queenDeadRef.current = false;
     setUiLearned({ ...learnedRef.current });
     setUiLevel(1);
     startLevel(1);
@@ -1773,6 +1794,8 @@ export default function Game() {
     queenRef.current.walkPhase = 0;
     knightDeadRef.current = false;
     advanceLevelAtRef.current = null;
+    queenDeathAtRef.current = null;
+    queenDeadRef.current = false;
 
     knightRef.current = makeKnight(lvl, learnedRef.current);
     setUiKnightHp(knightRef.current.hp);
@@ -1791,12 +1814,10 @@ export default function Game() {
     setUiState("playing");
   };
 
-  const nextLevel = () => startLevel(levelRef.current + 1);
   const restartFromMenu = () => {
     stateRef.current = "menu";
     setUiState("menu");
   };
-  const retryLevel = () => startLevel(levelRef.current);
 
   // sync state ref into useEffect access
   useEffect(() => {
@@ -1829,13 +1850,6 @@ export default function Game() {
           <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
             <div style={{ fontSize: 12, color: "var(--gold-glow)", letterSpacing: 2 }}>QUEEN OF ECHOES</div>
             <HpBar label="QUEEN" value={uiQueenHp} max={CFG.queen.maxHp} color="linear-gradient(90deg,#7a2bd0,#b46bff)" />
-          </div>
-          <div style={{
-            padding: "6px 14px", margin: "0 16px",
-            border: "2px solid var(--gold)", color: "var(--gold-glow)",
-            fontWeight: "bold", letterSpacing: 2, fontSize: 14,
-          }}>
-            LEVEL {uiLevel} / 10
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, alignItems: "flex-end" }}>
             <div style={{ fontSize: 12, color: "var(--muted)", letterSpacing: 2 }}>ADAPTING KNIGHT</div>
@@ -1886,20 +1900,6 @@ export default function Game() {
           })()}
 
           {uiState === "menu" && <MenuOverlay onStart={startGame} />}
-          {uiState === "levelClear" && (
-            <Overlay>
-              <div style={{ textAlign: "center" }}>
-                <div style={{ color: "var(--gold-glow)", fontSize: 28, letterSpacing: 4, marginBottom: 10 }}>
-                  KNIGHT FALLEN
-                </div>
-                <div style={{ color: "var(--text)", marginBottom: 18, fontSize: 14 }}>
-                  Level {levelRef.current} cleared. The next knight has studied your habits...
-                </div>
-                <LearnedSummary swingPct={swingPct} thrustPct={thrustPct} slamPct={slamPct} learned={uiLearned} />
-                <button style={btnPrimary} onClick={nextLevel}>ADVANCE TO LEVEL {levelRef.current + 1}</button>
-              </div>
-            </Overlay>
-          )}
           {uiState === "victory" && (
             <Overlay>
               <div style={{ textAlign: "center" }}>
@@ -1910,22 +1910,28 @@ export default function Game() {
                   All 10 knights have fallen. The castle is silent.
                 </div>
                 <LearnedSummary swingPct={swingPct} thrustPct={thrustPct} slamPct={slamPct} learned={uiLearned} />
-                <button style={btnPrimary} onClick={restartFromMenu}>RETURN TO MENU</button>
+                <button style={btnPrimary} onClick={startGame}>PLAY AGAIN</button>
               </div>
             </Overlay>
           )}
           {uiState === "defeat" && (
             <Overlay>
               <div style={{ textAlign: "center" }}>
-                <div style={{ color: "#ff6688", fontSize: 32, letterSpacing: 6, marginBottom: 10 }}>
+                <div style={{ color: "#ff6688", fontSize: 34, letterSpacing: 6, marginBottom: 10 }}>
                   THE QUEEN HAS FALLEN
                 </div>
-                <div style={{ color: "var(--text)", marginBottom: 18, fontSize: 14 }}>
-                  The knight learned your patterns. Try a new rhythm.
+                <div style={{ color: "var(--gold-glow)", marginBottom: 6, fontSize: 16, fontStyle: "italic" }}>
+                  &ldquo;{ENDING_DIALOGUE.queen}&rdquo;
+                </div>
+                <div style={{ color: "var(--muted)", marginBottom: 18, fontSize: 14 }}>
+                  Knight: &ldquo;{ENDING_DIALOGUE.knight}&rdquo;
+                </div>
+                <div style={{ color: "var(--text)", marginBottom: 18, fontSize: 13 }}>
+                  She reached level {levelRef.current} of 10 before the echoes faded.
                 </div>
                 <LearnedSummary swingPct={swingPct} thrustPct={thrustPct} slamPct={slamPct} learned={uiLearned} />
                 <div style={{ display: "flex", gap: 12, justifyContent: "center" }}>
-                  <button style={btnPrimary} onClick={retryLevel}>RETRY LEVEL {levelRef.current}</button>
+                  <button style={btnPrimary} onClick={startGame}>PLAY AGAIN</button>
                   <button style={btnGhost} onClick={restartFromMenu}>MAIN MENU</button>
                 </div>
               </div>

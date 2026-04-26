@@ -89,6 +89,23 @@ type Poison = { remaining: number; tickAt: number; damage: number; };
 
 type GameState = "menu" | "intro" | "playing" | "levelClear" | "victory" | "defeat";
 
+type Dialogue = { queen: string; knight: string };
+
+// Each death: queen begins arrogant, slowly becomes humble.
+// The knight grows from grief to grim resolve.
+const DEATH_DIALOGUES: Dialogue[] = [
+  { queen: "Pathetic. A child playing with a sword.",          knight: "I will not yield, monster." },
+  { queen: "Crawled back already? You bore me.",                knight: "Every fall sharpens my blade." },
+  { queen: "Persistent little gnat...",                          knight: "I am learning your every move." },
+  { queen: "Hmm. There is iron in you after all.",               knight: "I will end your reign, Queen." },
+  { queen: "Why will you not stay dead?",                        knight: "Because you cannot break me." },
+  { queen: "I... begin to feel your fire.",                      knight: "Then face me without your throne." },
+  { queen: "Forgive my arrogance, knight.",                      knight: "Forgiveness is for the dead." },
+  { queen: "You are no mere mortal anymore.",                    knight: "I am the answer to a tyrant." },
+  { queen: "I am... afraid of you.",                             knight: "Now you know how my people felt." },
+  { queen: "Strike true. End this echo.",                        knight: "For all who fell before me." },
+];
+
 type AdaptStats = {
   totalSwing: number;
   totalThrust: number;
@@ -223,6 +240,7 @@ export default function Game() {
   const [uiKnightHp, setUiKnightHp] = useState(0);
   const [uiKnightMax, setUiKnightMax] = useState(0);
   const [uiLearned, setUiLearned] = useState<AdaptStats>(emptyAdapt());
+  const [, setDialogueTick] = useState(0);
 
   // refs for the live game loop (avoid React re-render churn)
   const stateRef = useRef<GameState>("menu");
@@ -239,7 +257,14 @@ export default function Game() {
     invuln: 0, hitFlash: 0,
     dashing: 0, // frames left of dash thrust
     floatPhase: 0,
+    walkPhase: 0,        // animation cycle while moving on the ground
+    swingAnim: 0,        // frames since swing start (for sprite swing animation)
+    slamAnim: 0,         // frames since slam (for impact squash)
+    deathFlash: 0,       // brief red veil right after queen dies
   });
+  const deathsRef = useRef(0);
+  const dialogueRef = useRef<{ queen: string; knight: string; life: number; maxLife: number } | null>(null);
+  const respawnLockRef = useRef(0); // frames of "respawn invulnerability"
   const knightRef = useRef<Knight>(makeKnight(1, emptyAdapt()));
   const particlesRef = useRef<Particle[]>([]);
   const textsRef = useRef<FloatingText[]>([]);
@@ -332,6 +357,7 @@ export default function Game() {
     const q = queenRef.current;
     if (q.swingCd > 0) return;
     q.swingCd = CFG.queen.swingCd;
+    q.swingAnim = 18;
     swordArcsRef.current.push({
       x: q.x + q.w / 2 + q.facing * 40,
       y: q.y + 70,
@@ -365,6 +391,7 @@ export default function Game() {
     const q = queenRef.current;
     if (q.slamCd > 0 || !q.onGround) return;
     q.slamCd = CFG.queen.slamCd;
+    q.slamAnim = 28;
     const cx = q.x + q.w / 2;
     shockwavesRef.current.push({
       x: cx, y: GROUND_Y, r: 20, maxR: 260,
@@ -652,8 +679,18 @@ export default function Game() {
         if (q.slamCd > 0) q.slamCd--;
         if (q.invuln > 0) q.invuln--;
         if (q.hitFlash > 0) q.hitFlash--;
+        if (q.swingAnim > 0) q.swingAnim--;
+        if (q.slamAnim > 0) q.slamAnim--;
+        if (q.deathFlash > 0) q.deathFlash--;
+        if (respawnLockRef.current > 0) respawnLockRef.current--;
         if (!q.flying && q.flyTimer > 0 && q.flyTimer <= 60) q.flyTimer--;
         q.floatPhase += 0.05;
+        // Walk animation cycles only when actually moving on ground
+        if (q.onGround && Math.abs(q.vx) > 0.5) {
+          q.walkPhase += Math.min(0.32, Math.abs(q.vx) * 0.08);
+        } else {
+          q.walkPhase *= 0.9;
+        }
 
         // ----- KNIGHT AI -----
         knightThink();
@@ -849,15 +886,67 @@ export default function Game() {
             setUiState("levelClear");
           }
         }
-        if (q.hp <= 0) {
-          stateRef.current = "defeat";
-          setUiState("defeat");
+        if (q.hp <= 0 && respawnLockRef.current <= 0) {
+          // ----- AUTO RESPAWN with dialogue -----
+          deathsRef.current++;
+          const idx = Math.min(deathsRef.current - 1, DEATH_DIALOGUES.length - 1);
+          const line = DEATH_DIALOGUES[idx];
+          dialogueRef.current = { queen: line.queen, knight: line.knight, life: 300, maxLife: 300 };
+
+          // Big death burst, then fully reset the level state (queen + knight)
+          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(180, 110, 255, 0.9)", 40, 9);
+          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(255, 80, 120, 0.9)", 30, 7);
+          shake(20);
+
+          // Reset queen
+          q.hp = q.maxHp;
+          q.x = 200;
+          q.y = GROUND_Y - q.h;
+          q.vx = 0;
+          q.vy = 0;
+          q.swingCd = 0;
+          q.thrustCd = 0;
+          q.slamCd = 0;
+          q.flying = false;
+          q.flyTimer = 0;
+          q.dashing = 0;
+          q.invuln = 90;        // brief mercy invuln after respawn
+          q.deathFlash = 24;
+          q.swingAnim = 0;
+          q.slamAnim = 0;
+          respawnLockRef.current = 30;
+
+          // Reset the knight too so the player has a clean retry
+          knightRef.current = makeKnight(levelRef.current, learnedRef.current);
+          setUiKnightHp(knightRef.current.hp);
+          setUiKnightMax(knightRef.current.maxHp);
+
+          // Clear in-flight projectiles
+          arrowsRef.current = [];
+          fireballsRef.current = [];
+          poisonRef.current = [];
+          shockwavesRef.current = [];
+          swordArcsRef.current = [];
+
+          burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(180, 110, 255, 0.7)", 30, 6);
         }
 
         // sync UI hp every few frames
         if (tickRef.current % 4 === 0) {
           setUiQueenHp(Math.max(0, Math.round(q.hp)));
           setUiKnightHp(Math.max(0, Math.round(k.hp)));
+        }
+      }
+
+      // ----- dialogue tick (independent of state) -----
+      if (dialogueRef.current) {
+        dialogueRef.current.life--;
+        if (dialogueRef.current.life <= 0) {
+          dialogueRef.current = null;
+          setDialogueTick((n) => n + 1);
+        } else if (tickRef.current % 6 === 0) {
+          // re-render overlay periodically for fade
+          setDialogueTick((n) => n + 1);
         }
       }
 
@@ -1139,21 +1228,56 @@ export default function Game() {
 
   function drawQueen(ctx: CanvasRenderingContext2D, q: typeof queenRef.current) {
     const px = (n: number) => Math.round(n);
-    const ox = px(q.x);
-    const oy = px(q.y) + Math.sin(q.floatPhase) * (q.flying ? 6 : 2);
+    const moving = q.onGround && Math.abs(q.vx) > 0.5;
+
+    // -------- Per-pose deltas (computed BEFORE drawing) --------
+    // Walking bob: vertical sine; horizontal sway adds weight.
+    const walkBob = moving ? Math.sin(q.walkPhase) * 4 : 0;
+    const walkSway = moving ? Math.cos(q.walkPhase) * 3 : 0;
+    const walkTilt = moving ? Math.sin(q.walkPhase) * 0.04 : 0;
+
+    // Swing pose: lean forward fast, recover. Use 0..1 progress.
+    const swingProg = q.swingAnim > 0 ? 1 - q.swingAnim / 18 : 0;
+    // bell curve peak around 0.35
+    const swingBell = swingProg > 0 ? Math.sin(swingProg * Math.PI) : 0;
+    const swingLean = swingBell * 0.35; // radians, leaned in facing direction
+    const swingPushX = swingBell * 14;  // sprite shifts forward briefly
+
+    // Slam pose: big windup squash then ground impact stretch.
+    // slamAnim 28..0. windup 28..18, impact 18..0
+    const slamWindup = q.slamAnim > 18 ? (q.slamAnim - 18) / 10 : 0; // 0..1
+    const slamImpact = q.slamAnim > 0 && q.slamAnim <= 18 ? q.slamAnim / 18 : 0; // 1..0
+    const slamLiftY = -slamWindup * 26;        // queen rises during windup
+    const slamScaleY = 1 + slamWindup * 0.18 - slamImpact * 0.22; // tall, then squash
+    const slamScaleX = 1 - slamWindup * 0.08 + slamImpact * 0.18;
+
+    // Thrust: heavy forward lean while dashing
+    const thrusting = q.dashing > 0;
+    const thrustLean = thrusting ? 0.28 : 0;
+
+    // Jump tilt: lean back going up, forward coming down
+    const jumpTilt = !q.onGround && !q.flying ? clamp(q.vy * 0.02, -0.18, 0.22) : 0;
+
+    // Float bob (idle/flying)
+    const floatBob = Math.sin(q.floatPhase) * (q.flying ? 6 : 2);
+
+    const ox = px(q.x) + walkSway;
+    const oy = px(q.y) + floatBob + walkBob + slamLiftY;
     const w = q.w;
     const h = q.h;
 
-    // ground shadow
-    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    // ground shadow (shrinks as queen rises during slam windup, jump etc.)
+    const heightAboveGround = (GROUND_Y - (oy + h));
+    const shadowScale = clamp(1 - heightAboveGround / 240, 0.35, 1.1);
+    ctx.fillStyle = `rgba(0,0,0,${0.55 * shadowScale})`;
     ctx.beginPath();
-    ctx.ellipse(ox + w / 2, GROUND_Y + 4, w * 0.6, 8, 0, 0, Math.PI * 2);
+    ctx.ellipse(ox + w / 2, GROUND_Y + 4, w * 0.6 * shadowScale, 8 * shadowScale, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // aura glow
-    const auraR = 110 + Math.sin(q.floatPhase * 2) * 10;
+    // aura glow (intensifies during slam windup)
+    const auraR = 110 + Math.sin(q.floatPhase * 2) * 10 + slamWindup * 30;
     const aura = ctx.createRadialGradient(ox + w / 2, oy + h / 2, 10, ox + w / 2, oy + h / 2, auraR);
-    aura.addColorStop(0, "rgba(180, 110, 255, 0.45)");
+    aura.addColorStop(0, `rgba(180, 110, 255, ${0.45 + slamWindup * 0.25})`);
     aura.addColorStop(1, "rgba(180, 110, 255, 0)");
     ctx.fillStyle = aura;
     ctx.beginPath();
@@ -1175,21 +1299,28 @@ export default function Game() {
       ctx.restore();
     }
 
-    // ---- main sprite ----
+    // ---- main sprite (with pose transforms) ----
     if (queenImgReadyRef.current && queenImgRef.current) {
       const img = queenImgRef.current;
       ctx.save();
-      ctx.translate(ox + w / 2, oy + h / 2);
+      // anchor for transforms: feet
+      const cx = ox + w / 2 + q.facing * swingPushX;
+      const feetY = oy + h;
+      ctx.translate(cx, feetY);
+      // facing flip first
       ctx.scale(q.facing, 1);
+      // pose rotation (facing-relative tilt)
+      const totalLean = swingLean + thrustLean + walkTilt + jumpTilt;
+      ctx.rotate(totalLean);
+      // squash & stretch
+      ctx.scale(slamScaleX, slamScaleY);
+      // draw with feet at origin
+      ctx.drawImage(img, -w / 2, -h, w, h);
       // hit flash white tint via blend
       if (q.hitFlash > 0) {
-        ctx.globalAlpha = 1;
-        ctx.drawImage(img, -w / 2, -h / 2, w, h);
         ctx.globalCompositeOperation = "source-atop";
         ctx.fillStyle = "rgba(255,255,255,0.7)";
-        ctx.fillRect(-w / 2, -h / 2, w, h);
-      } else {
-        ctx.drawImage(img, -w / 2, -h / 2, w, h);
+        ctx.fillRect(-w / 2, -h, w, h);
       }
       ctx.restore();
     } else {
@@ -1198,20 +1329,55 @@ export default function Game() {
       ctx.fillRect(ox + 18, oy + 40, w - 36, h - 80);
     }
 
-    // glowing sword overlay during a swing for extra punch (drawn on top of sprite)
-    if (q.swingCd > CFG.queen.swingCd - 10) {
+    // Slam windup: shockwave-incoming ring under the queen feet
+    if (slamWindup > 0) {
+      ctx.strokeStyle = `rgba(255, 200, 90, ${slamWindup * 0.9})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.ellipse(ox + w / 2, GROUND_Y + 2, 60 + slamWindup * 30, 10, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // glowing sword overlay during a swing — animates with the lean
+    if (q.swingAnim > 0) {
       const swordSide = q.facing;
-      const sx = ox + w / 2 + swordSide * (w / 2 - 4);
+      const sx = ox + w / 2 + q.facing * swingPushX + swordSide * (w / 2 - 4);
       const sy = oy + h * 0.45;
       ctx.save();
       ctx.translate(sx, sy);
-      ctx.rotate(swordSide === 1 ? -0.3 : 0.3);
+      // sword sweeps from up to forward during the swing
+      const sweep = (1 - q.swingAnim / 18) * Math.PI; // 0 -> PI
+      ctx.rotate(swordSide === 1 ? -Math.PI / 2 + sweep : Math.PI / 2 - sweep);
       ctx.shadowColor = "#b46bff";
       ctx.shadowBlur = 24;
-      ctx.fillStyle = "rgba(220, 180, 255, 0.85)";
-      ctx.fillRect(-3, -70, 6, 90);
+      ctx.fillStyle = "rgba(220, 180, 255, 0.9)";
+      ctx.fillRect(-4, -90, 8, 110);
+      // crossguard
+      ctx.fillStyle = "#f6c453";
+      ctx.fillRect(-14, 18, 28, 6);
       ctx.shadowBlur = 0;
       ctx.restore();
+    }
+
+    // Death flash veil over the queen's spawn point
+    if (q.deathFlash > 0) {
+      ctx.globalAlpha = q.deathFlash / 24;
+      ctx.fillStyle = "rgba(255, 80, 120, 0.5)";
+      ctx.fillRect(ox - 30, oy - 30, w + 60, h + 60);
+      ctx.globalAlpha = 1;
+    }
+
+    // Respawn sparkle (brief invuln aura)
+    if (q.invuln > 0 && respawnLockRef.current === 0 && q.deathFlash > 0) {
+      // visible only right after respawn
+    }
+    if (q.invuln > 60) {
+      const ringR = 70 + Math.sin(tickRef.current * 0.4) * 6;
+      ctx.strokeStyle = "rgba(180, 110, 255, 0.55)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(ox + w / 2, oy + h / 2, ringR, 0, Math.PI * 2);
+      ctx.stroke();
     }
   }
 
@@ -1265,6 +1431,74 @@ export default function Game() {
       spriteKey = "idle";
     }
 
+    // ---- pose-driven transforms ----
+    // Walking bob: vertical sine while approach/retreat
+    const isWalking = (k.state === "approach" || k.state === "retreat");
+    const knightWalkPhase = tickRef.current * 0.32;
+    const walkBobK = isWalking && k.onGround ? Math.sin(knightWalkPhase) * 2 : 0;
+
+    // Attack pose: anticipation (pull back), strike (forward lean + small hop)
+    let attackLean = 0;
+    let attackPushX = 0;
+    let attackHop = 0;
+    if (k.state === "attack") {
+      // stateTimer goes 18..0; strike happens at frame 9
+      const t = (18 - k.stateTimer) / 18; // 0..1
+      // anticipation 0..0.4 (pulls back), strike 0.4..0.6 (forward), recovery 0.6..1
+      if (t < 0.4) {
+        attackLean = -t * 0.5;       // lean back
+        attackPushX = -t * 8;
+      } else if (t < 0.6) {
+        const s = (t - 0.4) / 0.2;
+        attackLean = -0.2 + s * 0.9; // snap forward (~0.7 rad)
+        attackPushX = -3 + s * 18;
+        attackHop = -Math.sin(s * Math.PI) * 6;
+      } else {
+        const s = (t - 0.6) / 0.4;
+        attackLean = 0.7 * (1 - s);  // recover
+        attackPushX = 15 * (1 - s);
+      }
+    }
+
+    // Bow pose: pull bowstring, then release jolt
+    let bowLean = 0;
+    let bowPushX = 0;
+    if (k.state === "shoot") {
+      const t = (30 - k.stateTimer) / 30;
+      if (t < 0.55) {
+        bowLean = t * 0.25;
+        bowPushX = -t * 6;
+      } else {
+        const s = (t - 0.55) / 0.45;
+        bowLean = 0.13 - s * 0.13;
+        bowPushX = -3 + s * 9;
+      }
+    }
+
+    // Cast pose: reach forward, scaled-up arm look via a tiny bob + tilt
+    let castLean = 0;
+    let castBob = 0;
+    if (k.state === "cast") {
+      const wobble = Math.sin(tickRef.current * 0.6);
+      castLean = 0.18 + wobble * 0.05;
+      castBob = wobble * 2;
+    }
+
+    // Roll/dodge: spin in the direction of motion
+    let rollSpin = 0;
+    if (k.state === "dodge" && (!k.onGround || k.invuln > 0)) {
+      const t = clamp(1 - k.stateTimer / 18, 0, 1);
+      rollSpin = -k.facing * t * Math.PI * 2;
+    }
+
+    // Jump tilt
+    const jumpTiltK = !k.onGround ? clamp(k.vy * 0.03, -0.25, 0.3) : 0;
+
+    // Compose
+    const totalLean = attackLean + bowLean + castLean + jumpTiltK + rollSpin;
+    const offX = attackPushX + bowPushX;
+    const offY = attackHop + walkBobK + castBob;
+
     // ---- main sprite ----
     const sprite = knightSpritesRef.current[spriteKey];
     if (sprite) {
@@ -1273,28 +1507,43 @@ export default function Game() {
       const displayH = k.h + 10;
       const aspect = sprite.naturalWidth / sprite.naturalHeight;
       const displayW = displayH * aspect;
-      const cx = ox + k.w / 2;
-      const bottom = oy + k.h;
+      const cx = ox + k.w / 2 + k.facing * offX;
+      const bottom = oy + k.h + offY;
       ctx.save();
-      ctx.translate(cx, bottom - displayH / 2);
-      // sprite faces right by default; flip when facing left
+      // anchor at feet so leans pivot off the ground
+      ctx.translate(cx, bottom);
       ctx.scale(k.facing, 1);
+      ctx.rotate(totalLean);
       ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(sprite, -displayW / 2, -displayH / 2, displayW, displayH);
+      ctx.drawImage(sprite, -displayW / 2, -displayH, displayW, displayH);
 
       if (k.hitFlash > 0) {
         ctx.globalCompositeOperation = "source-atop";
         ctx.fillStyle = "rgba(255,255,255,0.7)";
-        ctx.fillRect(-displayW / 2, -displayH / 2, displayW, displayH);
+        ctx.fillRect(-displayW / 2, -displayH, displayW, displayH);
       } else if (k.level >= 4) {
         // L4+ heavier-armor dark/gold tint
         ctx.globalCompositeOperation = "source-atop";
         ctx.fillStyle = "rgba(20, 10, 30, 0.22)";
-        ctx.fillRect(-displayW / 2, -displayH / 2, displayW, displayH);
+        ctx.fillRect(-displayW / 2, -displayH, displayW, displayH);
         ctx.fillStyle = "rgba(246, 196, 83, 0.12)";
-        ctx.fillRect(-displayW / 2, -displayH / 2, displayW, displayH);
+        ctx.fillRect(-displayW / 2, -displayH, displayW, displayH);
       }
       ctx.restore();
+
+      // Strike impact "swoosh" line on the strike frame
+      if (k.state === "attack" && k.stateTimer >= 7 && k.stateTimer <= 10) {
+        const sx = ox + k.w / 2 + k.facing * (k.w / 2 + 18);
+        const sy = oy + k.h * 0.45;
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.strokeStyle = "rgba(220, 220, 255, 0.85)";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, 0, 22, -0.6, 0.6);
+        ctx.stroke();
+        ctx.restore();
+      }
     } else {
       // fallback rectangle while sprite loads
       ctx.fillStyle = k.hitFlash > 0 ? "#ffffff" : "#9aa0a8";
@@ -1432,6 +1681,9 @@ export default function Game() {
   const startGame = () => {
     learnedRef.current = emptyAdapt();
     levelRef.current = 1;
+    deathsRef.current = 0;
+    dialogueRef.current = null;
+    respawnLockRef.current = 0;
     setUiLearned({ ...learnedRef.current });
     setUiLevel(1);
     startLevel(1);
@@ -1451,6 +1703,11 @@ export default function Game() {
     queenRef.current.flying = false;
     queenRef.current.flyTimer = 0;
     queenRef.current.dashing = 0;
+    queenRef.current.swingAnim = 0;
+    queenRef.current.slamAnim = 0;
+    queenRef.current.deathFlash = 0;
+    queenRef.current.invuln = 0;
+    queenRef.current.walkPhase = 0;
 
     knightRef.current = makeKnight(lvl, learnedRef.current);
     setUiKnightHp(knightRef.current.hp);
@@ -1535,6 +1792,33 @@ export default function Game() {
               background: "#0b0613",
             }}
           />
+
+          {/* Dialogue overlay (queen <-> knight) */}
+          {dialogueRef.current && (() => {
+            const d = dialogueRef.current!;
+            const fadeIn = clamp((d.maxLife - d.life) / 18, 0, 1);
+            const fadeOut = clamp(d.life / 30, 0, 1);
+            const alpha = Math.min(fadeIn, fadeOut);
+            return (
+              <div style={{
+                position: "absolute",
+                left: 16, right: 16, bottom: 16,
+                display: "flex", flexDirection: "column", gap: 8,
+                pointerEvents: "none",
+                opacity: alpha,
+                transition: "opacity 0.1s linear",
+              }}>
+                <div style={dialogueBoxQueen}>
+                  <div style={dialogueLabelQueen}>QUEEN</div>
+                  <div style={dialogueText}>{d.queen}</div>
+                </div>
+                <div style={dialogueBoxKnight}>
+                  <div style={dialogueLabelKnight}>KNIGHT</div>
+                  <div style={dialogueText}>{d.knight}</div>
+                </div>
+              </div>
+            );
+          })()}
 
           {uiState === "menu" && <MenuOverlay onStart={startGame} />}
           {uiState === "levelClear" && (
@@ -1723,4 +2007,49 @@ const panel: React.CSSProperties = {
 const panelTitle: React.CSSProperties = {
   color: "var(--gold-glow)",
   fontSize: 11, letterSpacing: 3, marginBottom: 8,
+};
+
+const dialogueBoxQueen: React.CSSProperties = {
+  background: "linear-gradient(180deg, rgba(40, 8, 60, 0.95), rgba(20, 4, 40, 0.95))",
+  border: "2px solid #b46bff",
+  borderLeft: "6px solid #b46bff",
+  padding: "10px 16px",
+  boxShadow: "0 0 20px rgba(180,110,255,0.4)",
+  alignSelf: "flex-start",
+  maxWidth: "70%",
+};
+
+const dialogueBoxKnight: React.CSSProperties = {
+  background: "linear-gradient(180deg, rgba(8, 30, 60, 0.95), rgba(4, 16, 36, 0.95))",
+  border: "2px solid #6cd0ff",
+  borderRight: "6px solid #6cd0ff",
+  padding: "10px 16px",
+  boxShadow: "0 0 20px rgba(108,208,255,0.35)",
+  alignSelf: "flex-end",
+  maxWidth: "70%",
+};
+
+const dialogueLabelQueen: React.CSSProperties = {
+  color: "#d8aaff",
+  fontSize: 10,
+  letterSpacing: 4,
+  marginBottom: 4,
+  fontWeight: "bold",
+};
+
+const dialogueLabelKnight: React.CSSProperties = {
+  color: "#9adfff",
+  fontSize: 10,
+  letterSpacing: 4,
+  marginBottom: 4,
+  fontWeight: "bold",
+  textAlign: "right",
+};
+
+const dialogueText: React.CSSProperties = {
+  color: "#fff",
+  fontSize: 16,
+  fontFamily: "'Courier New', monospace",
+  lineHeight: 1.3,
+  textShadow: "0 1px 2px rgba(0,0,0,0.8)",
 };

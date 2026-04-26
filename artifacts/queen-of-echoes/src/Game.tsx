@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { sfx, unlockAudio } from "./lib/sfx";
 import queenSpriteUrl from "./assets/queen_idle.png";
 import knightIdleUrl from "./assets/knight_idle.png";
 import knightWalkUrl from "./assets/knight_walk.png";
@@ -104,6 +105,21 @@ const DEATH_DIALOGUES: Dialogue[] = [
   { queen: "You are no mere mortal anymore.",                    knight: "I am the answer to a tyrant." },
   { queen: "I am... afraid of you.",                             knight: "Now you know how my people felt." },
   { queen: "Strike true. End this echo.",                        knight: "For all who fell before me." },
+];
+
+// Spoken when the QUEEN kills the knight at the end of a level.
+// Same arc: queen begins arrogant, ends solemn. Knight is the *next* one
+// stepping forward to take the fallen knight's place.
+const LEVEL_CLEAR_DIALOGUES: Dialogue[] = [
+  { queen: "One down. Nine more toys to break.",      knight: "He was my brother. I am next." }, // after L1
+  { queen: "Are they sending children now?",           knight: "I was not ready. I will be." }, // after L2
+  { queen: "Your blood is so warm on the stones.",     knight: "We are many. You are one." },   // after L3
+  { queen: "Your armor cracks like an eggshell.",      knight: "Each crack lets in more light." }, // after L4
+  { queen: "Stop. You smell of fear, knight.",         knight: "Fear is a friend in this hall." },  // after L5
+  { queen: "...Why do you keep coming?",               knight: "Because she did. Because he did." }, // after L6
+  { queen: "Your magic was... beautiful.",             knight: "Save your kindness for the dead." }, // after L7
+  { queen: "I begin to mourn each of you.",            knight: "Save your tears for yourself." },    // after L8
+  { queen: "Forgive me. I do not wish this anymore.",  knight: "Then lay down your crown." },        // after L9
 ];
 
 type AdaptStats = {
@@ -265,6 +281,8 @@ export default function Game() {
   const deathsRef = useRef(0);
   const dialogueRef = useRef<{ queen: string; knight: string; life: number; maxLife: number } | null>(null);
   const respawnLockRef = useRef(0); // frames of "respawn invulnerability"
+  const advanceLevelAtRef = useRef<number | null>(null); // tickRef.current at which to start the next level
+  const knightDeadRef = useRef(false); // suppress further hit logic between knight death and next level
   const knightRef = useRef<Knight>(makeKnight(1, emptyAdapt()));
   const particlesRef = useRef<Particle[]>([]);
   const textsRef = useRef<FloatingText[]>([]);
@@ -358,6 +376,7 @@ export default function Game() {
     if (q.swingCd > 0) return;
     q.swingCd = CFG.queen.swingCd;
     q.swingAnim = 18;
+    sfx.swing();
     swordArcsRef.current.push({
       x: q.x + q.w / 2 + q.facing * 40,
       y: q.y + 70,
@@ -381,6 +400,7 @@ export default function Game() {
     q.thrustCd = CFG.queen.thrustCd;
     q.dashing = 16;
     q.vx = q.facing * 18;
+    sfx.thrust();
     learnedRef.current.attemptsByAttack.thrust++;
     learnedRef.current.totalThrust++;
     setUiLearned({ ...learnedRef.current });
@@ -392,6 +412,7 @@ export default function Game() {
     if (q.slamCd > 0 || !q.onGround) return;
     q.slamCd = CFG.queen.slamCd;
     q.slamAnim = 28;
+    sfx.slam();
     const cx = q.x + q.w / 2;
     shockwavesRef.current.push({
       x: cx, y: GROUND_Y, r: 20, maxR: 260,
@@ -522,6 +543,7 @@ export default function Game() {
           floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(dmg)}`, "#ff7799");
           burst(q.x + q.w / 2, q.y + 60, "#ff7799", 8, 4);
           shake(3);
+          sfx.queenHit();
         }
       }
     } else if (k.state === "shoot") {
@@ -549,6 +571,7 @@ export default function Game() {
           });
         }
         burst(ax, ay, "#7aff8a", 10, 4);
+        sfx.bow();
       }
     } else if (k.state === "cast") {
       k.vx *= 0.2;
@@ -574,6 +597,7 @@ export default function Game() {
         });
         burst(ax, ay, "#5aaaff", 18, 5);
         burst(ax, ay, "#ffffff", 8, 3);
+        sfx.fireball();
       }
     } else if (k.state === "dodge") {
       k.vx *= 0.95;
@@ -632,6 +656,7 @@ export default function Game() {
                 floatText(k.x + k.w / 2, k.y - 6, `-${Math.round(dealt)}`, "#b46bff");
                 burst(k.x + k.w / 2, k.y + 10, "#b46bff", 14, 6);
                 shake(6);
+                sfx.knightHit();
                 setUiLearned({ ...learnedRef.current });
               }
             }
@@ -734,6 +759,7 @@ export default function Game() {
                 burst(k.x + k.w / 2, k.y + 10, "#d8aaff", 12, 5);
                 shake(4);
                 arc.hit = true;
+                sfx.knightHit();
                 setUiLearned({ ...learnedRef.current });
               }
             }
@@ -763,6 +789,7 @@ export default function Game() {
                 burst(k.x + k.w / 2, k.y + 10, "#ffd066", 18, 7);
                 shake(7);
                 sw.hit = true;
+                sfx.knightHit();
                 setUiLearned({ ...learnedRef.current });
               }
             }
@@ -797,6 +824,7 @@ export default function Game() {
               floatText(q.x + q.w / 2, q.y + 40, `-${Math.round(a.damage)}`, col);
               burst(a.x, a.y, col, 10, 4);
               shake(2);
+              sfx.queenHit();
               // Apply poison: 15% HP DoT after 3 seconds
               if (a.poison) {
                 poisonRef.current.push({
@@ -838,6 +866,7 @@ export default function Game() {
               burst(f.x, f.y, "#5aaaff", 30, 7);
               burst(f.x, f.y, "#ffffff", 14, 4);
               shake(8);
+              sfx.queenHit();
             }
             f.life = 0;
           }
@@ -859,6 +888,7 @@ export default function Game() {
             floatText(q.x + q.w / 2, q.y + 30, `POISON -${Math.round(p.damage)}`, "#7aff8a");
             burst(q.x + q.w / 2, q.y + q.h / 2, "#7aff8a", 24, 6);
             shake(5);
+            sfx.queenHit();
             p.remaining = 0;
           }
         }
@@ -877,15 +907,44 @@ export default function Game() {
         poisonRef.current = poisonRef.current.filter((p) => p.remaining > 0);
 
         // ----- WIN / LOSE -----
-        if (k.hp <= 0) {
+        if (k.hp <= 0 && !knightDeadRef.current) {
+          knightDeadRef.current = true;
+          sfx.knightDeath();
+          burst(k.x + k.w / 2, k.y + k.h / 2, "#ffd066", 40, 8);
+          burst(k.x + k.w / 2, k.y + k.h / 2, "#ffffff", 20, 5);
+          shake(14);
+
           if (levelRef.current >= 10) {
+            // Final victory still gets its own screen
             stateRef.current = "victory";
             setUiState("victory");
           } else {
-            stateRef.current = "levelClear";
-            setUiState("levelClear");
+            // Show queen<->knight dialogue, then auto-start the next level
+            const idx = Math.min(levelRef.current - 1, LEVEL_CLEAR_DIALOGUES.length - 1);
+            const line = LEVEL_CLEAR_DIALOGUES[idx];
+            dialogueRef.current = { queen: line.queen, knight: line.knight, life: 300, maxLife: 300 };
+            sfx.blip();
+            // Push the knight off-screen so the level looks "cleared" while dialogue plays
+            advanceLevelAtRef.current = tickRef.current + 240; // ~4s @ 60fps
+            // Clear in-flight projectiles
+            arrowsRef.current = [];
+            fireballsRef.current = [];
+            poisonRef.current = [];
+            shockwavesRef.current = [];
+            swordArcsRef.current = [];
           }
         }
+
+        // Auto-advance scheduler (after knight dies + dialogue)
+        if (
+          advanceLevelAtRef.current != null &&
+          tickRef.current >= advanceLevelAtRef.current
+        ) {
+          advanceLevelAtRef.current = null;
+          startLevel(levelRef.current + 1);
+          // dialogue keeps playing during the new fight; that's fine
+        }
+
         if (q.hp <= 0 && respawnLockRef.current <= 0) {
           // ----- AUTO RESPAWN with dialogue -----
           deathsRef.current++;
@@ -894,6 +953,7 @@ export default function Game() {
           dialogueRef.current = { queen: line.queen, knight: line.knight, life: 300, maxLife: 300 };
 
           // Big death burst, then fully reset the level state (queen + knight)
+          sfx.queenDeath();
           burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(180, 110, 255, 0.9)", 40, 9);
           burst(q.x + q.w / 2, q.y + q.h / 2, "rgba(255, 80, 120, 0.9)", 30, 7);
           shake(20);
@@ -1258,8 +1318,8 @@ export default function Game() {
     // Jump tilt: lean back going up, forward coming down
     const jumpTilt = !q.onGround && !q.flying ? clamp(q.vy * 0.02, -0.18, 0.22) : 0;
 
-    // Float bob (idle/flying)
-    const floatBob = Math.sin(q.floatPhase) * (q.flying ? 6 : 2);
+    // Float bob: ONLY when actually flying (Shift). Otherwise the queen is grounded.
+    const floatBob = q.flying ? Math.sin(q.floatPhase) * 6 : 0;
 
     const ox = px(q.x) + walkSway;
     const oy = px(q.y) + floatBob + walkBob + slamLiftY;
@@ -1679,11 +1739,14 @@ export default function Game() {
 
   // ---------- LEVEL CONTROL ----------
   const startGame = () => {
+    unlockAudio();
     learnedRef.current = emptyAdapt();
     levelRef.current = 1;
     deathsRef.current = 0;
     dialogueRef.current = null;
     respawnLockRef.current = 0;
+    advanceLevelAtRef.current = null;
+    knightDeadRef.current = false;
     setUiLearned({ ...learnedRef.current });
     setUiLevel(1);
     startLevel(1);
@@ -1708,6 +1771,8 @@ export default function Game() {
     queenRef.current.deathFlash = 0;
     queenRef.current.invuln = 0;
     queenRef.current.walkPhase = 0;
+    knightDeadRef.current = false;
+    advanceLevelAtRef.current = null;
 
     knightRef.current = makeKnight(lvl, learnedRef.current);
     setUiKnightHp(knightRef.current.hp);
